@@ -250,8 +250,8 @@ pub fn insert(n: NewShot<'_>) -> Result<i64, String> {
     })
 }
 
-/// OCR 完成晚于保存时回写文本(CLI 与外部脚本也可直接 UPDATE shots 表)
-#[allow(dead_code)]
+/// OCR 完成晚于保存时回写文本(画廊"识别文字"补识别走这里;
+/// CLI 与外部脚本也可直接 UPDATE shots 表)
 pub fn update_ocr(id: i64, ocr_text: &str, lines_json: &str, status: &str) -> Result<(), String> {
     with_db(|conn| {
         conn.execute(
@@ -267,6 +267,17 @@ pub fn delete_row(id: i64) -> Result<(), String> {
     with_db(|conn| {
         conn.execute("DELETE FROM shots WHERE id=?1", rusqlite::params![id])?;
         Ok(())
+    })
+}
+
+/// 按 id 取单条(CLI gallery get / 外部接入用)
+pub fn get(id: i64) -> Result<Option<ShotRow>, String> {
+    with_db(|conn| {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SELECT_COLS} FROM shots WHERE id = ?1"
+        ))?;
+        let mut rows = stmt.query_map([id], row_from)?.filter_map(|r| r.ok());
+        Ok(rows.next())
     })
 }
 
@@ -371,6 +382,10 @@ pub struct GalleryUi {
     just_closed: bool,
     /// 主画被双击,请求进入全屏查看(调用方 take_want_viewer 后接管)
     want_viewer: bool,
+    /// 画廊内补识别进行中:该 shot 的 id(同一时刻只允许一个任务)
+    ocr_busy: Option<i64>,
+    /// 缺 OCR 模型只提示一次(与编辑器 ocr_missing_notified 同款)
+    ocr_missing_notified: bool,
 }
 
 impl Default for GalleryUi {
@@ -386,6 +401,8 @@ impl Default for GalleryUi {
             preview: None,
             just_closed: false,
             want_viewer: false,
+            ocr_busy: None,
+            ocr_missing_notified: false,
         }
     }
 }
@@ -476,12 +493,12 @@ impl GalleryUi {
         let win = egui::Window::new(tr.gallery_title)
             .id(Id::unique("gallery"))
             .open(&mut open)
-            .resizable(true)
             .collapsible(false)
             .pivot(Align2::CENTER_CENTER)
             .default_pos(screen_center)
-            .default_size(Vec2::new(820.0, 560.0))
-            .min_size(Vec2::new(640.0, 540.0))
+            // 固定尺寸:egui Window 默认跟随内容高度,选中项的 OCR 文本一多一少
+            // 窗口就跟着变大变小;锁定后不再随内容抖动
+            .fixed_size(Vec2::new(820.0, 560.0))
             .show(ctx, |ui| {
                 toast = self.body(ctx, ui, tr);
             });
@@ -610,12 +627,13 @@ impl GalleryUi {
             return None;
         }
 
-        // ---- 流行布局:上面主画,下面缩略图条(filmstrip)----
+        // ---- 布局:左主画 + 右识别文本,下方元数据/按钮/缩略图条 ----
         let visuals = ui.visuals().clone();
         let total = ui.available_size();
+        let full_w = ui.available_width();
         let strip_h = THUMB_H + 16.0 + 8.0; // 缩略图 + 日期行 + 余量
-        let ocr_h = (total.y * 0.22).clamp(70.0, 120.0);
-        let reserved = strip_h + ocr_h + 88.0; // 元数据行 + 按钮行 + 分隔线/间距
+        let ocr_w = 260.0; // 右侧识别文本栏固定宽
+        let reserved = strip_h + 88.0; // 元数据行 + 按钮行 + 分隔线/间距
         let preview_h = (total.y - reserved).max(180.0);
 
         let Some(row) = self
@@ -626,37 +644,73 @@ impl GalleryUi {
         };
         self.load_preview(ctx, &row);
 
-        // ---- 主画:占满剩余高度,等比缩放居中;双击进入全屏查看 ----
-        let (pv_rect, pv_resp) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), preview_h),
-            egui::Sense::click(),
-        );
-        {
-            let p = ui.painter_at(pv_rect);
-            p.rect_filled(pv_rect, 6.0, visuals.extreme_bg_color);
-            match &self.preview {
-                Some((id, tex)) if *id == row.id => {
-                    p.image(
-                        tex.id(),
-                        fit_rect(tex.size_vec2(), pv_rect.shrink(4.0)),
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
-                _ => {
-                    p.text(
-                        pv_rect.center(),
-                        Align2::CENTER_CENTER,
-                        if row.file.is_file() { "…" } else { tr.gallery_missing_file },
-                        FontId::proportional(13.0),
-                        visuals.weak_text_color(),
-                    );
+        ui.horizontal(|ui| {
+            // ---- 主画:等比缩放居中;双击进入全屏查看 ----
+            let pv_w = (full_w - ocr_w - 12.0).max(200.0);
+            let (pv_rect, pv_resp) = ui.allocate_exact_size(
+                Vec2::new(pv_w, preview_h),
+                egui::Sense::click(),
+            );
+            {
+                let p = ui.painter_at(pv_rect);
+                p.rect_filled(pv_rect, 6.0, visuals.extreme_bg_color);
+                match &self.preview {
+                    Some((id, tex)) if *id == row.id => {
+                        p.image(
+                            tex.id(),
+                            fit_rect(tex.size_vec2(), pv_rect.shrink(4.0)),
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                    _ => {
+                        p.text(
+                            pv_rect.center(),
+                            Align2::CENTER_CENTER,
+                            if row.file.is_file() { "…" } else { tr.gallery_missing_file },
+                            FontId::proportional(13.0),
+                            visuals.weak_text_color(),
+                        );
+                    }
                 }
             }
-        }
-        if pv_resp.double_clicked() {
-            self.want_viewer = true;
-        }
+            if pv_resp.double_clicked() {
+                self.want_viewer = true;
+            }
+
+            // ---- 右侧识别文本:与主画同高的圆角底板,超出滚动(高度恒定,
+            //      选中项有无文本都不影响布局)----
+            let (ocr_rect, _) =
+                ui.allocate_exact_size(Vec2::new(ocr_w, preview_h), egui::Sense::hover());
+            ui.painter_at(ocr_rect)
+                .rect_filled(ocr_rect, 6.0, visuals.extreme_bg_color);
+            ui.scope_builder(
+                // horizontal 里要显式给纵向布局,否则子 UI 继承横向排版
+                egui::UiBuilder::new()
+                    .max_rect(ocr_rect.shrink(8.0))
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                |ui| {
+                    ui.label(egui::RichText::new(tr.gallery_ocr_title).weak().small());
+                    ui.add_space(2.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("gallery-ocr")
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            if self.ocr_busy == Some(row.id) {
+                                ui.label(egui::RichText::new(tr.gallery_ocr_running).weak());
+                                ui.add_space(2.0);
+                            }
+                            if row.ocr_lines.is_empty() {
+                                ui.label(egui::RichText::new(tr.gallery_no_ocr).weak());
+                            } else {
+                                for l in &row.ocr_lines {
+                                    ui.label(format!("{} {}", circled(l.no), l.text));
+                                }
+                            }
+                        });
+                },
+            );
+        });
         ui.add_space(4.0);
         let status_note = match row.ocr_status.as_str() {
             "done" => String::new(),
@@ -675,21 +729,21 @@ impl GalleryUi {
             .weak()
             .small(),
         );
-        // ---- 带序号 OCR 文本 ----
-        egui::ScrollArea::vertical()
-            .id_salt("gallery-ocr")
-            .max_height(ocr_h)
-            .show(ui, |ui| {
-                if row.ocr_lines.is_empty() {
-                    ui.label(egui::RichText::new(tr.gallery_no_ocr).weak());
-                } else {
-                    for l in &row.ocr_lines {
-                        ui.label(format!("{} {}", circled(l.no), l.text));
-                    }
-                }
-            });
         ui.add_space(2.0);
         ui.horizontal(|ui| {
+            // ---- 识别文字:画廊内补识别并入库(优先标注侧车,旧图回退整图) ----
+            let ocr_label = if self.ocr_busy.is_some() {
+                tr.gallery_ocr_running
+            } else {
+                tr.gallery_ocr_btn
+            };
+            let ocr_resp = ui.add_enabled(
+                self.ocr_busy.is_none(),
+                egui::Button::new(egui::RichText::new(ocr_label)),
+            );
+            if ocr_resp.clicked() {
+                toast = self.request_ocr(&row, tr);
+            }
             if ui.button(tr.gallery_copy_image).clicked() {
                 toast = Some(copy_image(&row.file).map(|_| tr.copied_tip.to_string()));
             }
@@ -847,6 +901,80 @@ impl GalleryUi {
         std::mem::take(&mut self.want_viewer)
     }
 
+    /// 画廊内补识别:优先用纯标注白底侧车(保存时落的 gallery/ink/<stem>.png,
+    /// 只识别标注文字);旧图没有侧车则回退识别整张图。同一时刻只允许一个任务。
+    /// 返回要立即显示的 toast(回退说明/提交失败),识别完成的结果走 poll_ocr_done。
+    fn request_ocr(&mut self, row: &ShotRow, tr: &Strings) -> Option<Result<String, String>> {
+        if self.ocr_busy.is_some() {
+            return None;
+        }
+        let (path, fallback) = match ink_sidecar_path(&row.file) {
+            Some(p) if p.is_file() => (p, false),
+            _ => (row.file.clone(), true),
+        };
+        if ocr::submit_gallery(row.id, path) {
+            self.ocr_busy = Some(row.id);
+            fallback.then(|| Ok(tr.gallery_ocr_fallback.to_string()))
+        } else {
+            Some(Err(crate::i18n::fill(tr.ocr_failed, &["提交识别任务失败"])))
+        }
+    }
+
+    /// 画廊补识别结果轮询(app 每帧调用):成功写库并刷新列表,返回要显示的 toast。
+    /// 不依赖画廊窗口是否打开——窗口关着也能及时入库;忙时节流重绘。
+    pub fn poll_ocr_done(
+        &mut self,
+        ctx: &egui::Context,
+        tr: &Strings,
+    ) -> Option<Result<String, String>> {
+        if self.ocr_busy.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+        let done = ocr::poll_gallery()?;
+        if self.ocr_busy != Some(done.shot_id) {
+            return None; // 过期结果(忙标志挡住并发,理论上到不了这里)
+        }
+        self.ocr_busy = None;
+        // 诊断:与编辑器 OCR 同款埋点(POINTTOFIX_GEOM_LOG=1 打印耗时与行数)
+        if std::env::var("POINTTOFIX_GEOM_LOG").is_ok() {
+            eprintln!(
+                "[gallery-ocr] id={} took={:.2}s lines={:?}",
+                done.shot_id,
+                done.elapsed.as_secs_f32(),
+                done.result.as_ref().map(|l| l.len())
+            );
+        }
+        let lines = match done.result {
+            Ok(lines) => lines,
+            Err(e) => {
+                return Some(Err(match e {
+                    ocr::OcrError::ModelMissing => {
+                        // 缺模型只提示一次,别每张图都弹
+                        if self.ocr_missing_notified {
+                            return None;
+                        }
+                        self.ocr_missing_notified = true;
+                        tr.ocr_missing_once.to_string()
+                    }
+                    ocr::OcrError::Error(msg) => crate::i18n::fill(tr.ocr_failed, &[&msg]),
+                }));
+            }
+        };
+        if lines.is_empty() {
+            // 识别不到文字:只提示,不动库里已有的旧结果
+            return Some(Ok(tr.ocr_none.to_string()));
+        }
+        let text = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+        let json = ocr::lines_to_json(&lines);
+        match update_ocr(done.shot_id, &text, &json, "done") {
+            Ok(()) => {
+                self.reload();
+                Some(Ok(tr.gallery_ocr_saved.to_string()))
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
+
     /// 全屏查看当前选中截图:黑底等比铺满所在视口(渲染进独立查看视口)。
     /// Esc 或点击返回 true——视口的创建/销毁由调用方负责。
     pub fn viewer_ui(&mut self, ui: &mut egui::Ui, tr: &Strings) -> bool {
@@ -951,13 +1079,23 @@ fn copy_image(path: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// 删除一条:图片进回收站 + 删缩略图 + 删 DB 行(触发器同步 FTS)
-fn delete_shot(row: &ShotRow) -> Result<(), String> {
+/// 删除一条:图片进回收站 + 删缩略图/侧车 + 删 DB 行(触发器同步 FTS)
+pub fn delete_shot(row: &ShotRow) -> Result<(), String> {
     trash::delete(&row.file).map_err(|e| format!("回收站: {e}"))?;
     if let Some(thumb) = &row.thumb {
         let _ = std::fs::remove_file(thumb);
     }
+    if let Some(ink) = ink_sidecar_path(&row.file) {
+        let _ = std::fs::remove_file(ink);
+    }
     delete_row(row.id)
+}
+
+/// 主图对应的纯标注白底侧车路径 gallery/ink/<stem>.png(保存时落的约定;
+/// 旧版本保存的图没有,调用方需回退识别整张图)。删除主图时一并清理。
+fn ink_sidecar_path(main: &Path) -> Option<PathBuf> {
+    let stem = main.file_stem()?.to_string_lossy();
+    Some(main.parent()?.join("ink").join(format!("{stem}.png")))
 }
 
 #[cfg(test)]

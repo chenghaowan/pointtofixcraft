@@ -1,13 +1,18 @@
-//! 无头 CLI:让脚本 / AI 代理能独立完成"截图 → OCR → 入库"闭环。
+//! 无头 CLI:让脚本 / AI 代理能独立完成"截图 → OCR → 入库"闭环,并管理截图库。
 //!
 //! ```text
-//! pointtofix --capture x,y,w,h [--out path] [--ocr] [--json]
+//! pointtofix --capture x,y,w,h [--out path] [--ocr] [--json]   # 区域截图
+//! pointtofix --capture-full [--ocr] [--json]                   # 虚拟桌面全屏截图
+//! pointtofix gallery list   [--query 文本] [--json]            # 截图库检索(FTS/LIKE)
+//! pointtofix gallery get    --id N [--json]                    # 单条详情(含 OCR 行)
+//! pointtofix gallery delete --id N [--json]                    # 删除(图进回收站)
 //! ```
 //! - 坐标为虚拟桌面物理像素,语义与 GUI 框选一致(允许负值,越界自动裁);
 //! - 无 `--out`:落到画廊目录(%APPDATA%\pointtofix\gallery)并写 SQLite,
 //!   `--json` 输出回执(id / 文件路径 / OCR 行)供调用方解析;
 //! - 有 `--out`:只写指定文件(PNG/WebP 按扩展名),不落库;
 //! - `--ocr` 需要 det/rec/词典齐全,缺失时明确报错、退出码非 0;
+//! - `gallery` 子命令读写 %APPDATA%\pointtofix\gallery.db(契约见 docs/db-schema.md);
 //! - 全程无 GUI、无弹窗。退出码:0 成功,1 失败,2 参数错误。
 //!
 //! release 构建是 GUI 子系统:交互终端里没有控制台可写,先 AttachConsole
@@ -24,22 +29,35 @@ use crate::i18n::Lang;
 use crate::ocr::{self, OcrLine};
 
 pub struct CliArgs {
-    pub region: (i32, i32, i32, i32),
+    /// None = --capture-full(运行时取虚拟桌面包围盒)
+    pub region: Option<(i32, i32, i32, i32)>,
     pub out: Option<PathBuf>,
     pub ocr: bool,
     pub json: bool,
 }
 
+pub enum GalleryCmd {
+    List { query: Option<String>, json: bool },
+    Get { id: i64, json: bool },
+    Delete { id: i64, json: bool },
+}
+
 pub enum CliAction {
-    /// 不带 --capture:正常启动 GUI
+    /// 不带 --capture/--capture-full/gallery:正常启动 GUI
     Gui,
     Run(CliArgs),
+    Gallery(GalleryCmd),
     Bad(String),
 }
 
 pub fn parse(args: impl Iterator<Item = String>) -> CliAction {
     let args: Vec<String> = args.collect();
+    // gallery 子命令
+    if args.first().map(String::as_str) == Some("gallery") {
+        return parse_gallery(&args[1..]);
+    }
     let mut region: Option<(i32, i32, i32, i32)> = None;
+    let mut full = false;
     let mut out: Option<PathBuf> = None;
     let mut ocr = false;
     let mut json = false;
@@ -63,6 +81,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> CliAction {
                 }
                 region = Some((vals[0], vals[1], vals[2], vals[3]));
             }
+            "--capture-full" => full = true,
             "--out" => {
                 i += 1;
                 match args.get(i) {
@@ -74,22 +93,88 @@ pub fn parse(args: impl Iterator<Item = String>) -> CliAction {
             "--json" => json = true,
             other => {
                 return CliAction::Bad(format!(
-                    "未知参数 {other}(支持 --capture x,y,w,h / --out path / --ocr / --json)"
+                    "未知参数 {other}(支持 --capture x,y,w,h / --capture-full / --out path / --ocr / --json / gallery list|get|delete)"
                 ))
             }
         }
         i += 1;
     }
+    if full {
+        if region.is_some() {
+            return CliAction::Bad("--capture-full 与 --capture 不能同时使用".into());
+        }
+        return CliAction::Run(CliArgs { region: None, out, ocr, json });
+    }
     match region {
         None => CliAction::Gui,
-        Some(region) => CliAction::Run(CliArgs { region, out, ocr, json }),
+        Some(region) => CliAction::Run(CliArgs { region: Some(region), out, ocr, json }),
     }
 }
 
-/// 无头执行:截图 →(可选 OCR)→ 落盘/入库 → 输出回执。返回进程退出码。
-pub fn run(args: CliArgs) -> i32 {
+fn parse_gallery(rest: &[String]) -> CliAction {
+    let Some(cmd) = rest.first().map(String::as_str) else {
+        return CliAction::Bad("gallery 需要子命令: list / get / delete".into());
+    };
+    let mut query = None;
+    let mut id: Option<i64> = None;
+    let mut json = false;
+    let mut i = 1;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--query" | "-q" => {
+                i += 1;
+                match rest.get(i) {
+                    Some(q) => query = Some(q.clone()),
+                    None => return CliAction::Bad("--query 需要检索文本".into()),
+                }
+            }
+            "--id" => {
+                i += 1;
+                match rest.get(i).and_then(|v| v.trim().parse().ok()) {
+                    Some(v) => id = Some(v),
+                    None => return CliAction::Bad("--id 需要一个整数".into()),
+                }
+            }
+            "--json" => json = true,
+            other => {
+                return CliAction::Bad(format!(
+                    "gallery 未知参数 {other}(支持 list [--query 文本] / get --id N / delete --id N / --json)"
+                ))
+            }
+        }
+        i += 1;
+    }
+    match cmd {
+        "list" => CliAction::Gallery(GalleryCmd::List { query, json }),
+        "get" => match id {
+            Some(id) => CliAction::Gallery(GalleryCmd::Get { id, json }),
+            None => CliAction::Bad("gallery get 需要 --id N".into()),
+        },
+        "delete" => match id {
+            Some(id) => CliAction::Gallery(GalleryCmd::Delete { id, json }),
+            None => CliAction::Bad("gallery delete 需要 --id N".into()),
+        },
+        other => CliAction::Bad(format!("gallery 未知子命令 {other}(支持 list / get / delete)")),
+    }
+}
+
+/// CLI 总入口:挂父进程控制台后按子命令分发。返回进程退出码。
+pub fn run(action: CliAction) -> i32 {
     attach_console();
-    let (x, y, w, h) = args.region;
+    match action {
+        CliAction::Run(args) => run_capture(args),
+        CliAction::Gallery(cmd) => run_gallery(cmd),
+        CliAction::Bad(msg) => {
+            eprintln!("error: {msg}");
+            2
+        }
+        CliAction::Gui => 0,
+    }
+}
+
+/// 无头执行截图管线。返回进程退出码(0/1)。
+fn run_capture(args: CliArgs) -> i32 {
+    let (x, y, w, h) = args.region.unwrap_or_else(capture::virtual_screen);
     let Ok(shot) = capture::capture_region_px(x, y, w, h, Lang::En) else {
         return fail("截屏失败(区域无效或屏幕 DC 不可用)");
     };
@@ -178,6 +263,130 @@ pub fn run(args: CliArgs) -> i32 {
         }
     }
     0
+}
+
+/// gallery 子命令执行:list / get / delete。返回进程退出码。
+pub fn run_gallery(cmd: GalleryCmd) -> i32 {
+    match cmd {
+        GalleryCmd::List { query, json } => match gallery::list(query.as_deref().unwrap_or("")) {
+            Ok(rows) => {
+                if !json {
+                    println!("count={}", rows.len());
+                    for r in &rows {
+                        println!(
+                            "id={} time={} {}x{} app={} file={}",
+                            r.id,
+                            gallery::format_local_ms(r.created_at),
+                            r.width,
+                            r.height,
+                            r.app_name.as_deref().unwrap_or(""),
+                            r.file.display()
+                        );
+                    }
+                    return 0;
+                }
+                let mut s = String::from("{\"shots\":[");
+                for (i, r) in rows.iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    s.push_str(&shot_brief_json(r));
+                }
+                s.push_str("]}");
+                println!("{s}");
+                0
+            }
+            Err(e) => fail(&format!("检索失败: {e}")),
+        },
+        GalleryCmd::Get { id, json } => match gallery::get(id) {
+            Ok(Some(row)) => {
+                if !json {
+                    println!(
+                        "id={} time={} {}x{} {} app={} ocr_status={}",
+                        row.id,
+                        gallery::format_local_ms(row.created_at),
+                        row.width,
+                        row.height,
+                        row.file.display(),
+                        row.app_name.as_deref().unwrap_or(""),
+                        row.ocr_status
+                    );
+                    for l in &row.ocr_lines {
+                        println!("ocr[{}] {}", l.no, l.text);
+                    }
+                    return 0;
+                }
+                println!("{}", shot_full_json(&row));
+                0
+            }
+            Ok(None) => fail(&format!("截图 #{id} 不存在")),
+            Err(e) => fail(&format!("查询失败: {e}")),
+        },
+        GalleryCmd::Delete { id, json } => match gallery::get(id) {
+            Ok(Some(row)) => match gallery::delete_shot(&row) {
+                Ok(()) => {
+                    if json {
+                        println!("{{\"deleted\":true,\"id\":{id}}}");
+                    } else {
+                        println!("deleted id={id} file={}", row.file.display());
+                    }
+                    0
+                }
+                Err(e) => fail(&format!("删除失败: {e}")),
+            },
+            Ok(None) => fail(&format!("截图 #{id} 不存在")),
+            Err(e) => fail(&format!("查询失败: {e}")),
+        },
+    }
+}
+
+/// 列表行 JSON(不含 ocr_lines,详情走 gallery get)
+fn shot_brief_json(r: &gallery::ShotRow) -> String {
+    let thumb = r
+        .thumb
+        .as_ref()
+        .map(|p| format!("\"{}\"", ocr::json_escape(&p.display().to_string())))
+        .unwrap_or_else(|| "null".into());
+    let app = r
+        .app_name
+        .as_deref()
+        .map(|a| format!("\"{}\"", ocr::json_escape(a)))
+        .unwrap_or_else(|| "null".into());
+    format!(
+        "{{\"id\":{},\"created_at\":{},\"file\":\"{}\",\"thumb\":{thumb},\"width\":{},\"height\":{},\"file_size\":{},\"app_name\":{app},\"ocr_status\":\"{}\"}}",
+        r.id,
+        r.created_at,
+        ocr::json_escape(&r.file.display().to_string()),
+        r.width,
+        r.height,
+        r.file_size,
+        ocr::json_escape(&r.ocr_status),
+    )
+}
+
+/// 详情行 JSON(含全文与带框 OCR 行)
+fn shot_full_json(r: &gallery::ShotRow) -> String {
+    let mut s = shot_brief_json(r);
+    // 去掉结尾 '}',追加全文与 OCR 行后闭合
+    s.pop();
+    s.push_str(&format!(",\"ocr_text\":\"{}\"", ocr::json_escape(&r.ocr_text)));
+    s.push_str(",\"ocr_lines\":[");
+    for (i, l) in r.ocr_lines.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!(
+            "{{\"no\":{},\"text\":\"{}\",\"box\":[{},{},{},{}]}}",
+            l.no,
+            ocr::json_escape(&l.text),
+            l.rect[0],
+            l.rect[1],
+            l.rect[2],
+            l.rect[3]
+        ));
+    }
+    s.push_str("]}");
+    s
 }
 
 /// 阻塞等 OCR 结果(CLI 没有帧循环,直接轮询;2 分钟超时)

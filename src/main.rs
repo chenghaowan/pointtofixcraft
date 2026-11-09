@@ -42,15 +42,11 @@ fn load_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result<()> {
-    // 无头 CLI:pointtofix --capture x,y,w,h [--out path] [--ocr] [--json]
-    // 命中 --capture 时不初始化 eframe,截完即退(退出码 0 成功 / 非 0 失败)
+    // 无头 CLI:--capture / --capture-full / gallery 子命令
+    // 命中时不初始化 eframe,执行完即退(退出码 0 成功 / 1 失败 / 2 参数错误)
     match cli::parse(std::env::args().skip(1)) {
-        cli::CliAction::Run(args) => std::process::exit(cli::run(args)),
-        cli::CliAction::Bad(msg) => {
-            eprintln!("error: {msg}");
-            std::process::exit(2);
-        }
         cli::CliAction::Gui => {}
+        action => std::process::exit(cli::run(action)),
     }
     // 升级后的新进程:后台清理上一次升级留下的 *.exe.old / .part(见 update.rs)
     update::cleanup_startup();
