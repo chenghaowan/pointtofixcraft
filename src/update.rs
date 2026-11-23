@@ -2,7 +2,7 @@
 //!
 //! 版本源:Gitee Releases API 优先(国内直连,不需要 FastGithub),
 //! 失败再试 GitHub Releases API——与模型下载的双源策略一致。
-//! JSON 不引依赖,手写引号值提取(同 airuntime.rs 的做法)。
+//! JSON 不引依赖,手写引号值提取(同 update.rs 的手写风格)。
 //!
 //! 自替换用 Windows 的「运行中 exe 允许改名」特性:当前 exe 改名成
 //! `*.exe.old` → 把新 exe 复制回原路径 → 分离启动新进程 → UI 发 Close 结束
@@ -63,7 +63,7 @@ fn staged_exe() -> PathBuf {
     update_dir().join("pointtofix.exe")
 }
 
-// ---------- 极简 JSON 提取(同 airuntime.rs 的手写风格) ----------
+// ---------- 极简 JSON 提取(同本文件的手写风格) ----------
 
 /// 取 "key" 后第一个带引号的值
 fn json_str(src: &str, key: &str) -> Option<String> {

@@ -19,3 +19,6 @@ onnxruntime*.dll
 Thumbs.db
 .idea/
 .vscode/
+
+# ZCode 会话内部计划文件
+.zcode/
