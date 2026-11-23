@@ -14,12 +14,13 @@ use egui::{
 use image::ImageEncoder;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use sha2::Digest;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
 use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
-    SW_HIDE, SW_SHOWNOACTIVATE,
+    GetCursorPos, GetWindowRect, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
 };
 
 use crate::bgremove::{self, BgEngine, BgIssue, BgMethod};
@@ -75,6 +76,9 @@ enum ShotJob {
     Copy,
     /// OCR 标注内容:捕获帧隐藏底图,帧缓冲里只有墨迹,铺白底后交给 OCR
     OcrInk,
+    /// 保存的第二帧:与 OcrInk 同款白底墨迹帧,落盘为画廊侧车 gallery/ink/<stem>.png
+    /// (画廊"识别文字"只识别标注,见 gallery.rs)
+    SaveInk,
 }
 
 /// 截图状态机:Idle → NeedFrame(下一帧渲染时决定是否隐藏工具条) → Sent(已请求帧缓冲截图)
@@ -140,6 +144,12 @@ pub struct App {
     width: f32,
     drawing: bool,
     text_edit: Option<TextEditor>,
+    /// 覆盖层 IME 关联的当前状态(None=未干预,沿用系统默认)
+    overlay_ime: Option<bool>,
+    /// 入场后巡检千问语音条的剩余帧数(0=不巡检)
+    pill_guard: u32,
+    /// POINTTOFIX_AUTOTEST 自检:待机帧计数
+    autotest_frames: u32,
     toast: Option<(String, Instant)>,
     placed: bool,
     // 框选截图
@@ -193,6 +203,11 @@ pub struct App {
     bar_pos: Option<Pos2>,
     /// 待机面板位置(物理像素,跨启动保留;换显示器/DPI 都不漂移)
     standby_px: Option<Pos2>,
+    /// 待机面板物理尺寸与 STANDBY_SIZE × egui_ppp 连续不一致的帧数(尺寸守卫用)
+    standby_size_mismatch: u32,
+    /// 待机面板拖拽中:光标相对窗口左上角的抓取偏移(物理像素)。
+    /// Some = 正在拖,按住期间每帧把窗口挪到「光标 - 偏移」
+    standby_drag_offset: Option<(i32, i32)>,
     /// 覆盖层窗口句柄:按物理像素精确铺到目标显示器上
     hwnd: Option<HWND>,
     /// 标注目标显示器(「开始标注」按钮所在的那块屏)的物理矩形;待机时为主屏。
@@ -227,6 +242,8 @@ pub struct App {
     shot_skip_ink: bool,
     /// OCR 标注捕获帧:隐藏桌面底图与 region_clean,帧缓冲里只留墨迹
     shot_skip_backdrop: bool,
+    /// 保存主图成功后待捕获的画廊侧车目标路径(Some = 还差一帧白底墨迹帧)
+    ink_sidecar: Option<std::path::PathBuf>,
     /// 待机面板 / 工具条位置
     shot_sent_wait: u32,
     /// 去背进行中:隐藏覆盖层,等干净画面真正合成上屏后再抓屏(抓屏会连带覆盖层一起抓)
@@ -302,6 +319,9 @@ impl App {
             load_ui_state();
         let tr = lang.strings();
         let tray = tray::init(&cc.egui_ctx, tr.tray_show, tr.tray_exit);
+        if std::env::var("POINTTOFIX_GEOM_LOG").is_ok() {
+            eprintln!("[geom] startup: tray.is_some()={}", tray.is_some());
+        }
         // 铺满虚拟屏要按物理像素精确定位,egui 的视口命令只有逻辑坐标(要经过窗口 DPI 换算),
         // 跨不同 DPI 的显示器会偏,所以这里留一份 HWND 直接 SetWindowPos
         let hwnd = cc.window_handle().ok().and_then(|handle| match handle.as_raw() {
@@ -317,6 +337,9 @@ impl App {
             width: 4.0,
             drawing: false,
             text_edit: None,
+            overlay_ime: None,
+            pill_guard: 0,
+            autotest_frames: 0,
             toast: None,
             placed: false,
             region_armed: false,
@@ -348,6 +371,8 @@ impl App {
             eraser_last: None,
             bar_pos,
             standby_px,
+            standby_size_mismatch: 0,
+            standby_drag_offset: None,
             hwnd,
             screen: capture::primary_monitor_rect(),
             active_mon: None,
@@ -364,6 +389,7 @@ impl App {
             shot_skip_chrome: false,
             shot_skip_ink: false,
             shot_skip_backdrop: false,
+            ink_sidecar: None,
             shot_sent_wait: 0,
             debak_started: None,
             debak_frames: 0,
@@ -567,6 +593,98 @@ impl App {
         }
     }
 
+    /// 待机面板尺寸守卫:把窗口物理尺寸钉回 STANDBY_SIZE × egui 倍率。
+    ///
+    /// 为什么基准是 egui 的 ppp(winit 的窗口 scale)而不是 GetDpiForWindow:
+    /// 输入链路按 winit 的 scale 把物理坐标除成逻辑坐标,渲染布局也用同一个
+    /// scale——所以窗口物理尺寸必须等于 STANDBY_SIZE × egui_ppp,画面与命中才
+    /// 对得上。实测这台机器(主屏 2560×1600@200% + 上方副屏 1920×1080@100%)会
+    /// 向这个无边框常驻顶窗发虚假的 WM_DPICHANGED(96):winit 按建议矩形把窗口
+    /// 砍半(264×268 → 132×134)、位置也减半,却不更新 scale,egui 仍按 2× 渲染
+    /// ——「2× 渲染进一半大小的窗口」(画廊独立视口注释同款坑):帧缓冲被缩小
+    /// 塞回窗口看着正常,输入坐标却被砍半,面板右半/下半的控件(右上角 ×)
+    /// 永远点不到——「点 × 没反应」就是这个。以 egui_ppp 为基准把尺寸钉回去,
+    /// 渲染与输入重新一致;若 winit 真换了 DPI(面板被拖到 100% 副屏),scale
+    /// 跟着变,钉出的尺寸也随之正确。
+    ///
+    /// 连续 2 帧不一致才动手:虚假 DPICHANGED 常带 winit 自愈(实测窗口会在
+    /// 132×134 与 264×268 之间乒乓后自己回到正确尺寸),立刻 SetWindowPos 会跟
+    /// 它打架;稳定的不一致才钉。位置保持左上角不动(拖拽中 winit 自己跟随
+    /// 光标,这里只纠正尺寸),尺寸一致时什么都不做。
+    fn enforce_standby_size(&mut self, ctx: &Context) {
+        if self.mode != Mode::Standby || self.pending_entry {
+            self.standby_size_mismatch = 0;
+            return;
+        }
+        let Some(hwnd) = self.hwnd else { return };
+        let ppp = ctx.pixels_per_point().max(0.1);
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+            return;
+        }
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let want_w = (STANDBY_SIZE.x * ppp).round() as i32;
+        let want_h = (STANDBY_SIZE.y * ppp).round() as i32;
+        if (w - want_w).abs() <= 1 && (h - want_h).abs() <= 1 {
+            self.standby_size_mismatch = 0;
+            return;
+        }
+        self.standby_size_mismatch += 1;
+        if self.standby_size_mismatch < 3 {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                r.left,
+                r.top,
+                want_w,
+                want_h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+        // 多显示器排查用:同时打出 win32 侧 DPI,便于对照 egui ppp 是否被 winit 报错
+        if std::env::var("POINTTOFIX_GEOM_LOG").is_ok() {
+            let dpi = unsafe { GetDpiForWindow(hwnd) };
+            eprintln!(
+                "[geom] standby size pinned: {w}x{h} -> {want_w}x{want_h} (egui ppp {ppp}, winDpi {dpi})"
+            );
+        }
+    }
+
+    /// 拖拽开始:记录光标到窗口左上角的物理偏移(拖动全程窗口与光标保持这个相对位置)
+    fn begin_standby_drag(&self) -> Option<(i32, i32)> {
+        let hwnd = self.hwnd?;
+        let mut pt = POINT::default();
+        unsafe { GetCursorPos(&mut pt).ok()? };
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut r).ok()? };
+        Some((pt.x - r.left, pt.y - r.top))
+    }
+
+    /// 拖拽跟随:把窗口挪到「当前光标 - 抓取偏移」。物理像素直达 HWND,
+    /// 不经过 egui 的逻辑坐标换算,跨 DPI 边界也不会漂。
+    fn standby_drag_follow(&self) {
+        let Some((ox, oy)) = self.standby_drag_offset else { return };
+        let Some(hwnd) = self.hwnd else { return };
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                pt.x - ox,
+                pt.y - oy,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+
     // ---------- 状态切换 ----------
 
     /// 点击「开始标注」:锁定目标显示器,藏起待机面板,推迟到下一帧再抓底图和铺屏。
@@ -650,6 +768,17 @@ impl App {
                 });
             }
         }
+        // 抢焦点前先摘掉本窗口的 IME 关联:纯标注不需要输入法,
+        // 微软拼音的浮动工具栏不再被焦点唤出。
+        // 文字工具、设置面板的签名输入需要打字,active_ui 每帧按需恢复。
+        if let Some(hwnd) = self.hwnd {
+            capture::ime_set(hwnd, false);
+            self.overlay_ime = Some(false);
+        }
+        // 通义千问在监听前台窗口切换:覆盖层一全屏,它的语音输入条约 0.7s 后弹出
+        // (取证:差分窗口扫描 2026-11-08)。入场先收一次,再巡检约 3 秒兜住延迟弹出
+        capture::dismiss_voice_pill();
+        self.pill_guard = 180;
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         // 调试:POINTTOFIX_DEBACK=1 启动即对恢复的选区执行去背(自动化测试用)
         if std::env::var("POINTTOFIX_DEBACK").is_ok() {
@@ -717,6 +846,14 @@ impl App {
         self.backdrop_shot = None;
         self.mode = Mode::Standby;
         self.active_mon = None;
+        // 退出标注:恢复窗口默认 IME(待机面板的画廊搜索框要打中文)
+        if let Some(hwnd) = self.hwnd {
+            capture::ime_set(hwnd, true);
+        }
+        self.overlay_ime = None;
+        // 退出同样是焦点切换,千问语音条会再弹一次,当场收掉;巡检只属于标注态,清零
+        capture::dismiss_voice_pill();
+        self.pill_guard = 0;
         self.screen = capture::primary_monitor_rect();
         // 回到进入标注前的位置(多显示器时不会莫名其妙跳回主屏);没有记录才放主屏右上角
         let ppp = ctx.pixels_per_point();
@@ -744,8 +881,20 @@ impl App {
                 if grip.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
                 }
+                // 拖动不用 ViewportCommand::StartDrag(OS 模态拖拽循环):那条路有两道坑——
+                // egui-winit 要求窗口持有焦点才执行 drag_window(刚点过别的窗口就静默失效),
+                // 且 winit 处理 WM_NCLBUTTONDOWN 时会补发一条 dummy WM_MOUSEMOVE 把刚开的
+                // 模态循环立刻取消,面板根本拖不动、更别说跨屏。改成画廊视口同款思路:
+                // 记下抓取偏移,按住期间每帧把窗口直接 SetWindowPos 到「光标 - 偏移」,
+                // 全程物理像素,不依赖焦点,跨 DPI 显示器也没有模态循环踩踏问题。
                 if grip.drag_started() {
-                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    self.standby_drag_offset = self.begin_standby_drag();
+                }
+                if grip.drag_stopped() {
+                    self.standby_drag_offset = None;
+                }
+                if grip.dragged() {
+                    self.standby_drag_follow();
                 }
                 // 顶行:标题 + 右上角关闭(×)
                 // 标题前的 logo:内嵌 PNG,首帧解码成纹理,尺寸对齐 12pt 标题
@@ -774,6 +923,25 @@ impl App {
                             [20.0, 20.0],
                             egui::Button::new(egui::RichText::new("×").size(15.0)),
                         );
+                        // 输入排查:指针在窗口内时打印 × 的命中状态(GEOM_LOG)
+                        if std::env::var("POINTTOFIX_GEOM_LOG").is_ok() {
+                            let in_window = ui.input(|i| {
+                                i.pointer.latest_pos().is_some_and(|p| {
+                                    p.x >= 0.0 && p.y >= 0.0 && p.x <= 132.0 && p.y <= 134.0
+                                })
+                            });
+                            let any_down = ui.input(|i| i.pointer.any_down());
+                            if in_window && (any_down || close.hovered() || grip.hovered()) {
+                                let p = ui.input(|i| i.pointer.latest_pos());
+                                eprintln!(
+                                    "[geom] standby pointer={p:?} down={any_down} close.rect={:?} close.hovered={} close.clicked={} grip.rect={:?}",
+                                    close.rect,
+                                    close.hovered(),
+                                    close.clicked(),
+                                    grip.rect,
+                                );
+                            }
+                        }
                         if close.on_hover_text(tr.exit_program_tip).clicked() {
                             // 关闭 = 藏进托盘(真退出在托盘菜单);托盘建失败时保持旧行为
                             if self.tray.is_some() {
@@ -831,6 +999,24 @@ impl App {
 
     fn active_ui(&mut self, ctx: &Context) {
         let tr = self.lang.strings();
+        // IME 联动:进入标注时已挂起输入法(见 enter_active),这里按需恢复——
+        // 文字工具开着编辑器、或设置面板有签名输入框时要打字;其余状态保持挂起,
+        // 输入法工具栏/候选窗不跟着焦点回来
+        let want_ime = self.tool == Tool::Text || self.text_edit.is_some() || self.show_settings;
+        if self.overlay_ime != Some(want_ime) {
+            if let Some(hwnd) = self.hwnd {
+                capture::ime_set(hwnd, want_ime);
+                self.overlay_ime = Some(want_ime);
+            }
+        }
+        // 入场巡检窗口:纯标注阶段每半秒再收一次千问语音条(焦点切换可能延迟弹出);
+        // 进入打字状态(文字工具/设置面板)后不再打扰——那时弹语音条是用户自己开的
+        if self.pill_guard > 0 {
+            self.pill_guard -= 1;
+            if !want_ime && self.pill_guard % 30 == 0 {
+                capture::dismiss_voice_pill();
+            }
+        }
         // 画廊全屏查看打开时输入全归查看器(Esc/点击由 gallery_ui 关闭),
         // 不能让画布/热键/Esc 退出链同时响应
         if self.viewer_open {
@@ -2180,12 +2366,7 @@ impl App {
                         self.canvas.clear();
                     }
                     ui.end_row();
-                    if self
-                        .icon_btn(ui, Icon::Gallery, tr.tool_gallery, self.show_gallery, false)
-                        .clicked()
-                    {
-                        self.show_gallery = !self.show_gallery;
-                    }
+                    // 画廊入口已移到待机首页,标注工具栏不再提供
                     if self
                         .icon_btn(ui, Icon::Ocr, tr.tool_ocr, self.show_ocr, false)
                         .clicked()
@@ -3104,8 +3285,16 @@ impl App {
         // OCR 标注识别成功时不弹 toast(结果窗已有"正在识别"反馈),失败才提示
         match result {
             Err(e) => self.set_toast(Err(e)),
-            Ok(msg) if job != ShotJob::OcrInk => self.set_toast(Ok(msg)),
+            Ok(msg) if !matches!(job, ShotJob::OcrInk | ShotJob::SaveInk) => {
+                self.set_toast(Ok(msg))
+            }
             Ok(_) => {}
+        }
+        // 保存成功且有待写侧车:再捕一帧白底墨迹(与 OcrInk 同管线,见 Save 分支)
+        if job == ShotJob::Save && self.ink_sidecar.is_some() {
+            self.shot_job = Some(ShotJob::SaveInk);
+            self.shot_phase = ShotPhase::NeedFrame;
+            ctx.request_repaint();
         }
     }
 
@@ -3131,8 +3320,9 @@ impl App {
         };
         let tr = self.lang.strings();
         let (ow, oh) = (overlay.size[0], overlay.size[1]);
-        // OCR 标注识别:捕获帧只渲染了墨迹,铺白底后(可选裁选区)直接交给 OCR 线程
-        if job == ShotJob::OcrInk {
+        // OCR 标注识别 / 保存侧车:捕获帧只渲染了墨迹,铺白底后(可选裁选区)
+        // 交给 OCR 线程(OcrInk)或写画廊侧车(SaveInk)
+        if matches!(job, ShotJob::OcrInk | ShotJob::SaveInk) {
             let mut rgba = vec![255u8; ow * oh * 4];
             flatten_over(&mut rgba, &overlay, 0, 0, ow, oh);
             let mut shot =
@@ -3167,13 +3357,21 @@ impl App {
                     }
                 }
             }
-            return match ocr::submit(shot) {
-                Some(id) => {
-                    self.ocr_pending = Some(id);
-                    ctx.request_repaint();
-                    Ok(String::new()) // 结果窗显示"正在识别",不弹 toast
+            return match job {
+                ShotJob::OcrInk => match ocr::submit(shot) {
+                    Some(id) => {
+                        self.ocr_pending = Some(id);
+                        ctx.request_repaint();
+                        Ok(String::new()) // 结果窗显示"正在识别",不弹 toast
+                    }
+                    None => Err(i18n::fill(tr.ocr_failed, &["提交识别任务失败"])),
+                },
+                ShotJob::SaveInk => {
+                    // 画廊侧车:失败只记日志,不影响保存主图
+                    save_ink_sidecar(&shot, self.ink_sidecar.take().as_deref());
+                    Ok(String::new())
                 }
-                None => Err(i18n::fill(tr.ocr_failed, &["提交识别任务失败"])),
+                _ => unreachable!("Save/Copy 不会走白底墨迹帧"),
             };
         }
         // 1) 桌面底图(只抓需要的区域;crop 是窗口内坐标,截屏要换成桌面坐标)
@@ -3205,6 +3403,19 @@ impl App {
                 // 画廊入库:缩略图 + 内容指纹 + 来源软件 + OCR 文本
                 // (DB 失败只记日志,保存本身已成功,不影响用户)
                 self.insert_gallery_row(&shot, &path, size, &hash);
+                // 画廊"识别文字"用的纯标注白底图侧车(gallery/ink/<stem>.png):
+                // 有墨迹才捕;debug 模式捕获帧含工具条,不落侧车。
+                // poll_shot 看到 Some 会再臂一帧 SaveInk 捕获
+                let has_ink = !(self.canvas.shapes.is_empty() && self.canvas.current.is_none());
+                self.ink_sidecar = if has_ink && !self.debug_shot {
+                    let stem = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "ink".into());
+                    path.parent().map(|d| d.join("ink").join(format!("{stem}.png")))
+                } else {
+                    None
+                };
                 let detail = format!("{} ({})", path.display(), human_size(size));
                 Ok(i18n::fill(tr.saved_tip, &[&detail]))
             }
@@ -3221,7 +3432,7 @@ impl App {
                     .map_err(|e| e.to_string())?;
                 Ok(format!("{prefix}{}", tr.copied_tip))
             }
-            ShotJob::OcrInk => unreachable!("OcrInk 已在上方提交 OCR"),
+            ShotJob::OcrInk | ShotJob::SaveInk => unreachable!("已在上方白底墨迹帧分支处理"),
         }
     }
 
@@ -3719,6 +3930,37 @@ fn save_shot_image(shot: &capture::Shot, set: ShotSettings) -> Result<(std::path
     Ok((path, bytes.len() as u64, hash))
 }
 
+/// 画廊侧车落盘:纯标注白底图 → gallery/ink/<主图stem>.png(画廊"识别文字"只识别标注)。
+/// 帧缓冲已是 RGBA 序(实测印章色即期望色;OcrInk 的 GEOM_LOG 落盘历史上有一次
+/// swap,与其不一致,以实测为准),直接编码 PNG;失败只记日志,不影响保存主图。
+fn save_ink_sidecar(shot: &capture::Shot, dest: Option<&std::path::Path>) {
+    let Some(dest) = dest else { return };
+    if let Some(parent) = dest.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            eprintln!("[gallery] 侧车目录创建失败 {}: {e}", parent.display());
+            return;
+        }
+    }
+    let (w, h) = (shot.width as u32, shot.height as u32);
+    let encoded = image::RgbaImage::from_raw(w, h, shot.rgba.clone()).map(|img| {
+        let mut buf = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut buf)
+            .write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8)
+            .map(|_| buf)
+    });
+    match encoded {
+        Some(Ok(bytes)) => {
+            if let Err(e) = std::fs::write(dest, &bytes) {
+                eprintln!("[gallery] 侧车写入失败 {}: {e}", dest.display());
+            } else if std::env::var("POINTTOFIX_GEOM_LOG").is_ok() {
+                eprintln!("[gallery] 侧车已写入 {} ({} KB)", dest.display(), bytes.len() / 1024);
+            }
+        }
+        Some(Err(e)) => eprintln!("[gallery] 侧车编码失败: {e}"),
+        None => eprintln!("[gallery] 侧车像素数据不完整"),
+    }
+}
+
 /// 时间章文本:点击那刻的本地日期+整点。中日文用"…23时"式,其余用"2026-10-30 23:00"式
 fn local_time_stamp_text(lang: Lang) -> String {
     // GetLocalTime 只是读时钟,无失败路径
@@ -3767,6 +4009,8 @@ impl eframe::App for App {
         }
         // 显示器热插拔 / 改分辨率 / 改缩放:刷新布局,标注层重新铺满目标显示器
         self.sync_screen_layout(&ctx);
+        // 待机面板尺寸守卫:把物理尺寸钉回 STANDBY_SIZE × egui_ppp(见函数注释)
+        self.enforce_standby_size(&ctx);
         // 多显示器排查用:POINTTOFIX_GEOM_LOG=1 时打印前 10 帧、之后每 120 帧的视口/窗口实际几何
         if std::env::var("POINTTOFIX_GEOM_LOG").is_ok() {
             self.geom_log_frames += 1;
@@ -3808,8 +4052,20 @@ impl eframe::App for App {
                 }
             }
         }
+        // 自检:POINTTOFIX_AUTOTEST=1 时,待机约 10 秒后自动进标注(无头联调用;
+        // 待机重绘约 2s/帧,不能按 60fps 帧数计时)
+        if self.mode == Mode::Standby && std::env::var("POINTTOFIX_AUTOTEST").is_ok() {
+            self.autotest_frames += 1;
+            if self.autotest_frames == 5 {
+                self.begin_enter_active(&ctx);
+            }
+        }
         // 模型下载进度:完成/失败 toast + 忙时节流重绘
         self.poll_downloads(&ctx);
+        // 画廊补识别结果:及时写库 + toast(不依赖画廊窗口是否开着)
+        if let Some(t) = self.gallery.poll_ocr_done(&ctx, self.lang.strings()) {
+            self.set_toast(t);
+        }
         // 升级:定时自动检查 + 检查/下载结果分流
         self.poll_update(&ctx);
         // 截图/去背帧:隐藏界面元素;去背期间额外隐藏标注层(图层隔离,标注不进背景处理)
@@ -3823,8 +4079,9 @@ impl eframe::App for App {
         let capture_pending = self.shot_job.is_some() && self.shot_phase != ShotPhase::Idle;
         self.shot_skip_chrome = (capture_pending && !self.debug_shot) || debaking;
         // OCR 标注捕获:底图与去背白底都算"截图内容",捕获帧一并隐藏,只留墨迹
-        self.shot_skip_backdrop =
-            self.shot_job == Some(ShotJob::OcrInk) && self.shot_phase != ShotPhase::Idle;
+        // (SaveInk 侧车帧同款:帧缓冲里只留墨迹)
+        self.shot_skip_backdrop = matches!(self.shot_job, Some(ShotJob::OcrInk | ShotJob::SaveInk))
+            && self.shot_phase != ShotPhase::Idle;
         self.poll_shot(&ctx);
         self.poll_bg_job(&ctx);
         self.poll_ocr_job(&ctx);

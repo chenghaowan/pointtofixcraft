@@ -41,7 +41,6 @@ pub enum Icon {
     /// 清空全部
     ClearAll,
     /// 画廊(双栏窗口)
-    Gallery,
     /// OCR 识别结果(文本行)
     Ocr,
     Save,
@@ -403,38 +402,6 @@ pub fn draw(p: &Painter, icon: Icon, rect: Rect, color: Color32, bg: Color32) {
                 ],
                 Stroke::new(1.6, color),
             );
-        }
-        Icon::Gallery => {
-            // 相册:相框 + 山形照片 + 右上角小太阳
-            let r = Rect::from_min_max(
-                Pos2::new(c.x - h, c.y - h * 0.85),
-                Pos2::new(c.x + h, c.y + h * 0.85),
-            );
-            p.rect_stroke(
-                r,
-                CornerRadius::same(2),
-                Stroke::new(1.8, color),
-                eframe::epaint::StrokeKind::Inside,
-            );
-            p.add(Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x - h * 0.7, c.y + h * 0.6),
-                    Pos2::new(c.x - h * 0.15, c.y - h * 0.25),
-                    Pos2::new(c.x + h * 0.25, c.y + h * 0.6),
-                ],
-                color,
-                Stroke::NONE,
-            ));
-            p.add(Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x + h * 0.05, c.y + h * 0.6),
-                    Pos2::new(c.x + h * 0.5, c.y - h * 0.05),
-                    Pos2::new(c.x + h * 0.75, c.y + h * 0.6),
-                ],
-                color,
-                Stroke::NONE,
-            ));
-            p.circle_filled(Pos2::new(c.x + h * 0.45, c.y - h * 0.45), h * 0.14, color);
         }
         Icon::Ocr => {
             // 文本识别:文档轮廓 + 三行字线 + 左下角放大镜(识别=读出来)

@@ -13,6 +13,14 @@ PointToFix 把每次「保存」的截图与其 OCR 文本写入一个 SQLite �
 %APPDATA%\pointtofix\gallery\thumbs\*.png
 ```
 
+另有**纯标注白底侧车**(v0.3.5 起):保存时若画布有标注,额外落一张只含标注墨迹的白底图:
+
+```
+%APPDATA%\pointtofix\gallery\ink\<主图同名>.png
+```
+
+画廊的「识别文字」按钮优先对它 OCR(**只识别标注文字,不含截图背景**),结果经 `UPDATE shots` 回写 `ocr_text/ocr_lines/ocr_status`;旧版本保存的图没有侧车,该按钮回退为识别整张图。侧车文件不进数据库,按上述约定派生,主图删除时一并清理。
+
 数据库为 **WAL 模式**,第三方软件(如 RAG 管道)可以只读连接并发访问,不影响 GUI 写入。写入方只有 PointToFix 自身。
 
 ## 表结构

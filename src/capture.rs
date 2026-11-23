@@ -8,8 +8,10 @@
 //! 标注是"单屏"的:调用方先用 [`monitor_from_point`] 找到按钮所在的显示器,
 //! 再把这块显示器的矩形交给 [`capture_region_px`] 整块抓取。
 
-use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::core::{BOOL, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::UI::Input::Ime::{ImmAssociateContextEx, HIMC, IACE_DEFAULT};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
@@ -18,9 +20,10 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, GW_HWNDNEXT, SM_CXSCREEN,
-    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    FindWindowW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
+    ShowWindow, GW_HWNDNEXT, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
 };
 
 use crate::i18n::Lang;
@@ -80,6 +83,49 @@ pub fn cursor_point() -> Option<(i32, i32)> {
     let mut p = POINT::default();
     unsafe { GetCursorPos(&mut p).ok()? };
     Some((p.x, p.y))
+}
+
+/// 挂起/恢复某个窗口的输入法上下文。on=false 时解除该窗口与线程默认
+/// IME 上下文的关联:输入法不在此窗口激活,微软拼音的浮动工具栏、
+/// 候选窗就不会随窗口抢焦点而弹出。on=true 恢复线程默认上下文。
+/// 只影响这一个窗口(子窗口各自继承);画廊等独立视口有自己的 HWND,不受影响。
+pub fn ime_set(hwnd: HWND, on: bool) {
+    unsafe {
+        if on {
+            let _ = ImmAssociateContextEx(hwnd, HIMC::default(), IACE_DEFAULT);
+        } else {
+            let _ = ImmAssociateContextEx(hwnd, HIMC::default(), 0);
+        }
+    }
+}
+
+/// 收起通义千问桌面端的语音输入悬浮条。
+///
+/// 实测(2026-11-08 差分窗口扫描取证):点「开始标注」覆盖层全屏抢焦点后约
+/// 0.7 秒,qianwen.exe 会弹出类名 `QianwenShellVoiceInputWinUIOverlay` 的语音
+/// 输入条(360x340 的 WinUI 透明容器,胶囊画在中下部),顶在标注层上,像是
+/// 我们调起的;退出标注时它也会再弹。千问在监听前台窗口切换。
+///
+/// 它忽略 WM_CLOSE(实测弹出的条挂了 8 秒不消失),所以三管齐下:
+/// WM_CLOSE → Esc 键 → 直接 SW_HIDE。返回是否找到并处理了可见的语音条。
+pub fn dismiss_voice_pill() -> bool {
+    let class = HSTRING::from("QianwenShellVoiceInputWinUIOverlay");
+    let found = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) };
+    let Ok(hwnd) = found else {
+        return false;
+    };
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return false;
+    }
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        // 语音条类 UI 一般响应 Esc 收起;直接投递按键消息
+        let _ = PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as _), LPARAM(0));
+        let _ = PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(VK_ESCAPE.0 as _), LPARAM(0));
+        // 兜底:WinUI 浮层对两者都可能装死,直接藏掉窗口
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    true
 }
 
 /// 所有显示器的物理像素矩形(虚拟桌面坐标)。

@@ -108,6 +108,77 @@ pub fn poll() -> Option<OcrDone> {
     worker().rx.lock().ok()?.try_recv().ok()
 }
 
+// ---------- 画廊补识别(独立通道) ----------
+
+/// 画廊"识别文字"专用:输入是已入库图片的路径,解码与识别都在专用线程完成。
+/// 不与编辑器共用 submit/poll 队列——poll_ocr_job 每帧按 id 清队,画廊结果走
+/// 同一条通道会被编辑器吃掉。
+pub struct GalleryDone {
+    pub shot_id: i64,
+    /// 线程内总耗时(含图片解码;AI Runtime 路径含 HTTP 往返)
+    pub elapsed: Duration,
+    pub result: Result<Vec<OcrLine>, OcrError>,
+}
+
+struct GalleryJob {
+    shot_id: i64,
+    path: PathBuf,
+}
+
+struct GalleryWorker {
+    tx: Sender<GalleryJob>,
+    rx: Mutex<Receiver<GalleryDone>>,
+}
+
+static GALLERY: OnceLock<GalleryWorker> = OnceLock::new();
+
+fn gallery_worker() -> &'static GalleryWorker {
+    GALLERY.get_or_init(|| {
+        let (job_tx, job_rx) = channel::<GalleryJob>();
+        let (done_tx, done_rx) = channel::<GalleryDone>();
+        std::thread::Builder::new()
+            .name("pointtofix-ocr-gallery".into())
+            // ORT 首跑模型需要较深的调用栈,与主 OCR 线程同款配置
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || gallery_loop(job_rx, done_tx))
+            .expect("无法启动画廊 OCR 线程");
+        GalleryWorker { tx: job_tx, rx: Mutex::new(done_rx) }
+    })
+}
+
+/// 提交画廊补识别:按路径在线程内解码(不卡 UI);并发由调用方的忙标志挡住
+pub fn submit_gallery(shot_id: i64, path: PathBuf) -> bool {
+    gallery_worker().tx.send(GalleryJob { shot_id, path }).is_ok()
+}
+
+/// 非阻塞取回已完成的画廊识别(app 每帧轮询,画廊窗口关着也能及时入库)
+pub fn poll_gallery() -> Option<GalleryDone> {
+    gallery_worker().rx.lock().ok()?.try_recv().ok()
+}
+
+fn gallery_loop(rx: Receiver<GalleryJob>, tx: Sender<GalleryDone>) {
+    // 独立会话缓存:与主 OCR 线程互不干扰(AI Runtime 优先时不会走到本地模型)
+    let mut cached: Option<(PathBuf, PathBuf, Vec<String>, OcrSessions)> = None;
+    while let Ok(job) = rx.recv() {
+        let started = Instant::now();
+        let result = decode_image(&job.path)
+            .and_then(|shot| run_job(&Job { id: 0, shot }, &mut cached));
+        let done =
+            GalleryDone { shot_id: job.shot_id, elapsed: started.elapsed(), result };
+        if tx.send(done).is_err() {
+            break; // UI 已退出
+        }
+    }
+}
+
+/// 图片文件 → Shot(画廊侧车/主图通用;失败给出可读原因)
+fn decode_image(path: &Path) -> Result<Shot, OcrError> {
+    let img =
+        image::open(path).map_err(|e| OcrError::Error(format!("读取图片失败: {e}")))?;
+    let rgba = img.to_rgba8();
+    Ok(Shot { width: rgba.width() as i32, height: rgba.height() as i32, rgba: rgba.into_raw() })
+}
+
 // ---------- 模型发现(复用 isnet 的搜索目录) ----------
 
 const DET_NAMES: [&str; 3] =

@@ -27,6 +27,12 @@ mod update;
 mod zipmin;
 
 use eframe::egui;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_SHOW, SW_RESTORE,
+};
 
 /// exe 资源里的 assets/app.ico 是同一张图,这里再设给窗口/任务栏(无边框窗口也要有图标)
 fn load_icon() -> egui::IconData {
@@ -41,12 +47,54 @@ fn load_icon() -> egui::IconData {
     }
 }
 
+/// 单实例守护:用命名互斥体判断是否已有 GUI 实例;有则把它的面板窗口唤到前台
+/// 并返回 true(调用方应退出)。互斥体句柄有意不关:进程存活期间持有,退出时
+/// 系统自动释放。「Local\」前缀 = 同一会话内单例,不同登录会话互不干扰。
+///
+/// 已知小窗口期:首个实例刚拿到互斥体、窗口尚未建好的 ~0.1s 内双开,
+/// 第二个实例找不到窗口,静默退出(重试几次把窗口期盖掉)。
+fn already_running_focus_existing() -> bool {
+    let created = unsafe { CreateMutexW(None, false, w!("Local\\PointToFixCraft.SingleInstance")) };
+    let already = match created {
+        // CreateMutexW 在「已存在」时仍返回有效句柄,靠 GetLastError 区分
+        Ok(_) => unsafe { GetLastError() == ERROR_ALREADY_EXISTS },
+        // 创建失败(几乎不可能):放行启动,宁可丢单例也别把程序卡死
+        Err(_) => false,
+    };
+    if !already {
+        return false;
+    }
+    // 已有实例:面板窗口标题固定为 "PointToFix"(无边框窗口,标题不可见,
+    // 只在任务栏 / Alt+Tab / FindWindow 里出现);画廊视口标题是本地化的「画廊」,
+    // 不会误中。藏进托盘时 ShowWindow 把面板重新显示出来。
+    unsafe {
+        for _ in 0..5 {
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("PointToFix")) {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else if !IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                let _ = SetForegroundWindow(hwnd);
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    true
+}
+
 fn main() -> eframe::Result<()> {
     // 无头 CLI:--capture / --capture-full / gallery 子命令
     // 命中时不初始化 eframe,执行完即退(退出码 0 成功 / 1 失败 / 2 参数错误)
     match cli::parse(std::env::args().skip(1)) {
         cli::CliAction::Gui => {}
         action => std::process::exit(cli::run(action)),
+    }
+    // 单实例:已有一个 GUI 实例在跑时把它唤到前台,本次直接退出。
+    // CLI 子命令不受限(它们瞬起瞬灭,不创建互斥体)。
+    if already_running_focus_existing() {
+        return Ok(());
     }
     // 升级后的新进程:后台清理上一次升级留下的 *.exe.old / .part(见 update.rs)
     update::cleanup_startup();
