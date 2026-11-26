@@ -42,6 +42,9 @@ pointtofix.exe --capture 100,100,800,600 --ocr --json
 
 # 只落一个临时文件(不进画廊不写库)
 pointtofix.exe --capture 0,0,1920,1080 --out D:\\tmp\\shot.png
+
+# 查版本号(不截图、不启动 GUI):输出 "pointtofix 0.3.4"
+pointtofix.exe --version
 ```
 
 - `--ocr` 需要 OCR 模型已就位(det/rec/词典);缺失时报错、退出码非 0。

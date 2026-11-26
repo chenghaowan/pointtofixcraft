@@ -8,11 +8,20 @@
 //! `*.exe.old` → 把新 exe 复制回原路径 → 分离启动新进程 → UI 发 Close 结束
 //! 旧进程。新进程启动时后台清理残留的 `.exe.old`(旧实例退干净才能删掉)。
 //! 中间任何一步失败都回滚改名,应用保持可用。
+//!
+//! 重启握手:新进程是「旧进程先 spawn、再 Close」拉起来的,启动那一刻旧进程
+//! 还活着、单实例互斥体还在它手里。所以旧进程把自己的 PID 交给新进程
+//! (环境变量),新进程在 main 最前面 [`wait_predecessor`] 等它退净再往下走。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+
+use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{
+    OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+};
 
 use crate::download::{self, Phase, Progress};
 use crate::zipmin;
@@ -25,6 +34,10 @@ const GITEE_RELEASES_PAGE: &str = "https://gitee.com/chenghao_wan/pointtofixcraf
 const GITEE_DOWNLOAD_BASE: &str = "https://gitee.com/chenghao_wan/pointtofixcraft/releases/download";
 /// 便携包附件名(两端发布流程保持一致)
 const ZIP_ASSET: &str = "pointtofix-craft-portable.zip";
+/// 升级重启时传给新进程的环境变量:拉起它的旧进程 PID(新进程要先等它退净)
+const RESTART_PID_ENV: &str = "POINTTOFIX_UPDATE_PID";
+/// 升级重启时传给新进程的环境变量:旧进程的面板藏在托盘,新进程也照原样藏着启动
+const START_HIDDEN_ENV: &str = "POINTTOFIX_START_HIDDEN";
 
 /// 检查到的新版本信息
 #[derive(Clone, Debug, PartialEq)]
@@ -281,17 +294,35 @@ fn run_download(info: UpdateInfo, cancel: std::sync::Arc<AtomicBool>) {
     if info.zip_url != candidates[0] {
         candidates.push(info.zip_url.clone());
     }
-    let mut result = Err("没有可用的下载地址".to_string());
-    for url in &candidates {
-        set(Phase::Connecting, 0, 0, None);
-        result = download::http_download_file(url, &zip_path, &cancel, &|r, t| {
-            set(Phase::Downloading, r, t, None)
-        });
-        if result.is_ok() || cancel.load(Ordering::Relaxed) {
-            break;
+    // 自检:POINTTOFIX_UPDATE_ZIP=<本地 zip> 时不联网,把这个包当作下载结果——
+    // 自动化验证「下载之后」的替换重启链路用(前后两个进程都能跑当前这份代码)
+    let result = match std::env::var("POINTTOFIX_UPDATE_ZIP").ok() {
+        Some(local) => {
+            set(Phase::Downloading, 0, 0, None);
+            // 联网下载那条路由 http_download_file 自己建目录,这里得自己来
+            std::fs::create_dir_all(update_dir())
+                .map_err(|e| format!("建升级目录失败: {e}"))
+                .and_then(|()| {
+                    std::fs::copy(&local, &zip_path)
+                        .map(|_| ())
+                        .map_err(|e| format!("复制本地升级包失败: {e}"))
+                })
         }
-        // 失败(含停滞超时?WinHTTP 自身会报错)→ 换下一个源
-    }
+        None => {
+            let mut result = Err("没有可用的下载地址".to_string());
+            for url in &candidates {
+                set(Phase::Connecting, 0, 0, None);
+                result = download::http_download_file(url, &zip_path, &cancel, &|r, t| {
+                    set(Phase::Downloading, r, t, None)
+                });
+                if result.is_ok() || cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                // 失败(含停滞超时?WinHTTP 自身会报错)→ 换下一个源
+            }
+            result
+        }
+    };
     match result {
         Err(e) if e == "__cancelled__" => set(Phase::Cancelled, 0, 0, None),
         Err(e) => set(Phase::Failed, 0, 0, Some(e)),
@@ -338,9 +369,14 @@ fn find_exe(dir: &Path) -> Option<PathBuf> {
 
 // ---------- 应用升级(改名替换 + 重启) ----------
 
+/// 是不是升级重启拉起来的新进程(wait_predecessor 读到重启握手之后才为真)
+static POST_RESTART: AtomicBool = AtomicBool::new(false);
+
 /// 用已就绪的升级包替换当前 exe 并启动新版本;成功后调用方发 Close 退出。
 /// 失败会回滚(旧 exe 改回原名),应用继续可用。
-pub fn apply_and_restart() -> Result<(), String> {
+///
+/// `hidden`:面板此刻是不是藏在托盘里——新进程照原样启动,不突然冒出来。
+pub fn apply_and_restart(hidden: bool) -> Result<(), String> {
     let new_exe = staged_exe();
     if !new_exe.is_file() {
         return Err("升级包还没就绪".into());
@@ -358,28 +394,74 @@ pub fn apply_and_restart() -> Result<(), String> {
         return Err(format!("写入新版本失败: {e}"));
     }
     // 分离启动新版本;当前进程由 UI 层随后 Close 结束。
+    // 重启握手见模块注释:新进程凭 PID 等本进程退净,面板藏没藏也一并交棒。
+    let mut cmd = std::process::Command::new(&cur);
+    cmd.env(RESTART_PID_ENV, std::process::id().to_string());
+    if hidden {
+        cmd.env(START_HIDDEN_ENV, "1");
+    }
     // CREATE_NO_WINDOW:debug 版是控制台子系统,避免弹黑框。
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new(&cur)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| {
-                // 新进程没起来:回滚,旧程序还挂在 *.exe.old
-                let _ = std::fs::rename(&cur, &new_exe);
-                let _ = std::fs::rename(&bak, &cur);
-                format!("启动新版本失败: {e}")
-            })?;
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    #[cfg(not(windows))]
-    {
-        std::process::Command::new(&cur)
-            .spawn()
-            .map_err(|e| format!("启动新版本失败: {e}"))?;
-    }
+    cmd.spawn().map_err(|e| {
+        // 新进程没起来:回滚,旧程序恢复原名,新 exe 退回升级目录
+        let _ = std::fs::rename(&cur, &new_exe);
+        let _ = std::fs::rename(&bak, &cur);
+        format!("启动新版本失败: {e}")
+    })?;
     Ok(())
+}
+
+/// 升级重启的新进程在 main 最前面调用:等拉起自己的旧进程真正退出(最多 15 秒)。
+///
+/// 不等的话,新进程会被单实例守护当成「第二个实例」——把旧窗口唤到前台后
+/// 静默退出,而旧进程紧接着也退了,结果就是升级后程序凭空消失。
+/// 不是升级重启拉起来的(没有握手变量)则什么都不做。
+pub fn wait_predecessor() {
+    let Some(pid) = std::env::var(RESTART_PID_ENV).ok().and_then(|v| v.parse().ok()) else {
+        return;
+    };
+    // 握手只认这一次:读完即清,之后别的判断不会被它误导
+    std::env::remove_var(RESTART_PID_ENV);
+    POST_RESTART.store(true, Ordering::SeqCst);
+    let at = std::time::Instant::now();
+    let exited = wait_for_process(pid, 15_000);
+    if std::env::var("POINTTOFIX_GEOM_LOG").is_ok() {
+        eprintln!(
+            "[update] waited {} ms for predecessor pid {pid} (exited={exited})",
+            at.elapsed().as_millis()
+        );
+    }
+}
+
+/// 等进程退出:到超时返回 false(照样放行);打不开进程(多半已经退了)
+/// 也放行,返回 true——宁可多起一个实例,也不能让程序卡死在这里。
+fn wait_for_process(pid: u32, timeout_ms: u32) -> bool {
+    unsafe {
+        let Ok(proc) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+            return true;
+        };
+        let exited = WaitForSingleObject(proc, timeout_ms) == WAIT_OBJECT_0;
+        let _ = CloseHandle(proc);
+        exited
+    }
+}
+
+/// 本进程是不是刚被升级重启拉起来的(面板版本行据此确认「已升级到 vX」)
+pub fn is_post_restart() -> bool {
+    POST_RESTART.load(Ordering::SeqCst)
+}
+
+/// 启动时面板要不要藏进托盘:升级重启前藏在托盘的就照原样。
+/// 读完即清——之后本进程再升级重启时,按它自己当时的状态重新决定。
+pub fn start_hidden() -> bool {
+    let hidden = std::env::var(START_HIDDEN_ENV).is_ok();
+    std::env::remove_var(START_HIDDEN_ENV);
+    hidden
 }
 
 /// 启动清理(新进程开头调用):等旧实例退干净后删掉 *.exe.old,
@@ -502,6 +584,39 @@ mod tests {
         assert_eq!(std::fs::read(&cur).unwrap(), b"old");
         assert!(!bak.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_for_process_blocks_until_process_exits() {
+        // 睡 ~2 秒的子进程:要真等到它退出才返回 true
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping", "-n", "3", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("起测试子进程失败");
+        let at = std::time::Instant::now();
+        assert!(wait_for_process(child.id(), 10_000));
+        assert!(at.elapsed() >= Duration::from_millis(1500), "没等到子进程退出就返回了");
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn wait_for_process_gives_up_on_timeout_and_missing_pid() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping", "-n", "6", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("起测试子进程失败");
+        // 超时照样放行:返回 false,且不会把调用方一直挂住
+        let at = std::time::Instant::now();
+        assert!(!wait_for_process(child.id(), 300));
+        assert!(at.elapsed() < Duration::from_secs(5));
+        let _ = child.kill();
+        let _ = child.wait();
+        // 进程不存在(PID 打不开):当作退干净了,立即放行
+        let at = std::time::Instant::now();
+        assert!(wait_for_process(u32::MAX - 3, 10_000));
+        assert!(at.elapsed() < Duration::from_secs(2));
     }
 
     /// 在线验证真实 WinHTTP 链路(curl 不走系统代理,行为不代表 WinHTTP)。

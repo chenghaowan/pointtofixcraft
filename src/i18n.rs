@@ -256,21 +256,33 @@ pub struct Strings {
     pub debug_checkbox: &'static str,
     pub close: &'static str,
 
-    // 应用内升级(设置 → 关于)
+    // 应用内升级(待机面板底部的版本行 + 设置 → 关于)
     pub upd_check_btn: &'static str,
     pub upd_checking: &'static str,
     pub upd_uptodate: &'static str,
     /// 模板,含一个 `{}`(新版本号)
     pub upd_new_found: &'static str,
+    /// 一键升级:点了就下载,回到待机自动替换重启(不再分「下载」「重启」两步)
     pub upd_download_btn: &'static str,
+    /// 升级包已就绪但人还在标注:回到待机后自动重启升级
     pub upd_ready: &'static str,
     pub upd_apply_btn: &'static str,
     /// 悬停提示:一键升级做什么
     pub upd_apply_tip: &'static str,
-    /// 模板,含一个 `{}`(新版本号;启动自动检查命中时弹 toast)
+    /// 模板,含一个 `{}`(新版本号;自动检查发现新版本时弹 toast)
     pub upd_toast_new: &'static str,
     /// 模板,含一个 `{}`(失败原因)
     pub upd_failed: &'static str,
+    /// 待机面板 ↑ 的悬停提示;模板,含一个 `{}`(新版本号)
+    pub upd_arrow_tip: &'static str,
+    /// 待机面板 ↑ 下载中的悬停提示
+    pub upd_downloading_tip: &'static str,
+    /// 待机面板版本行:升级失败(点击重新检查)。面板只有 132pt 宽,各语言都要短
+    pub upd_retry: &'static str,
+    /// 升级重启完成后版本行上的确认;模板,含一个 `{}`(当前版本号)
+    pub upd_done: &'static str,
+    /// 托盘悬停提示的后缀;模板,含一个 `{}`(新版本号)
+    pub upd_tray_new: &'static str,
 
     // 截屏错误
     pub err_invalid_region: &'static str,
@@ -424,12 +436,17 @@ static ZH: Strings = Strings {
     upd_checking: "正在检查更新…",
     upd_uptodate: "已是最新版本",
     upd_new_found: "发现新版本 {}",
-    upd_download_btn: "下载升级包",
-    upd_ready: "升级包已就绪",
+    upd_download_btn: "立即升级",
+    upd_ready: "升级包已就绪,回到待机后自动重启升级",
     upd_apply_btn: "立即升级并重启",
     upd_apply_tip: "自动替换程序文件并重启,无需手动操作",
-    upd_toast_new: "发现新版本 {},可在设置 → 关于中升级",
+    upd_toast_new: "发现新版本 {},点击待机面板上的 ↑ 一键升级",
     upd_failed: "升级失败:{}",
+    upd_arrow_tip: "升级到 {}(自动下载并重启)",
+    upd_downloading_tip: "正在下载升级包…",
+    upd_retry: "升级失败,点击重试",
+    upd_done: "已升级到 {}",
+    upd_tray_new: "有新版本 {}",
 
     err_invalid_region: "无效区域",
     err_getdc: "GetDC 失败",
@@ -582,12 +599,17 @@ static EN: Strings = Strings {
     upd_checking: "Checking for updates…",
     upd_uptodate: "Up to date",
     upd_new_found: "New version {} available",
-    upd_download_btn: "Download update",
-    upd_ready: "Update package ready",
+    upd_download_btn: "Upgrade now",
+    upd_ready: "Update package ready — restarts automatically once back in standby",
     upd_apply_btn: "Upgrade & restart",
     upd_apply_tip: "Automatically replaces the program file and restarts — no manual steps",
-    upd_toast_new: "New version {} available — upgrade in Settings → About",
+    upd_toast_new: "New version {} available — click ↑ on the panel to upgrade",
     upd_failed: "Update failed: {}",
+    upd_arrow_tip: "Upgrade to {} (downloads and restarts automatically)",
+    upd_downloading_tip: "Downloading update…",
+    upd_retry: "Failed — retry",
+    upd_done: "Updated to {}",
+    upd_tray_new: "New version {} available",
 
     err_invalid_region: "Invalid region",
     err_getdc: "GetDC failed",
@@ -740,12 +762,17 @@ static DE: Strings = Strings {
     upd_checking: "Suche nach Updates…",
     upd_uptodate: "Bereits neueste Version",
     upd_new_found: "Neue Version {} verfügbar",
-    upd_download_btn: "Update herunterladen",
-    upd_ready: "Update-Paket bereit",
+    upd_download_btn: "Jetzt aktualisieren",
+    upd_ready: "Update-Paket bereit — startet automatisch neu, sobald wieder im Standby-Modus",
     upd_apply_btn: "Aktualisieren & neu starten",
     upd_apply_tip: "Ersetzt die Programmdatei automatisch und startet neu — ganz ohne Handarbeit",
-    upd_toast_new: "Neue Version {} verfügbar — Update unter Einstellungen → Über",
+    upd_toast_new: "Neue Version {} verfügbar — zum Aktualisieren ↑ im Panel anklicken",
     upd_failed: "Update fehlgeschlagen: {}",
+    upd_arrow_tip: "Auf {} aktualisieren (lädt herunter und startet automatisch neu)",
+    upd_downloading_tip: "Update wird heruntergeladen…",
+    upd_retry: "Update fehlgeschlagen",
+    upd_done: "Update auf {}",
+    upd_tray_new: "Neue Version {} verfügbar",
 
     err_invalid_region: "Ungültiger Bereich",
     err_getdc: "GetDC fehlgeschlagen",
@@ -898,14 +925,75 @@ static JA: Strings = Strings {
     upd_checking: "アップデートを確認中…",
     upd_uptodate: "最新バージョンです",
     upd_new_found: "新バージョン {} があります",
-    upd_download_btn: "アップデートをダウンロード",
-    upd_ready: "アップデート準備完了",
+    upd_download_btn: "今すぐアップデート",
+    upd_ready: "アップデート準備完了 — 待機に戻ると自動的に再起動します",
     upd_apply_btn: "今すぐ更新して再起動",
     upd_apply_tip: "プログラムファイルを自動的に置き換えて再起動します(手動操作不要)",
-    upd_toast_new: "新バージョン {} があります。設定 → About から更新できます",
+    upd_toast_new: "新バージョン {} があります。パネルの ↑ をクリックして更新",
     upd_failed: "アップデート失敗:{}",
+    upd_arrow_tip: "{} にアップデート(自動ダウンロードと再起動)",
+    upd_downloading_tip: "アップデートをダウンロード中…",
+    upd_retry: "更新失敗 · 再試行",
+    upd_done: "{} に更新しました",
+    upd_tray_new: "新バージョン {} があります",
 
     err_invalid_region: "無効な範囲です",
     err_getdc: "GetDC に失敗しました",
     err_bitblt: "BitBlt/GetDIBits に失敗しました",
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn placeholders(s: &str) -> usize {
+        s.matches("{}").count()
+    }
+
+    /// 升级相关的带参文案:四种语言的 `{}` 个数必须一致,
+    /// 否则某种语言填充后会缺参数、或多出字面的 {}
+    #[test]
+    fn update_templates_have_same_placeholder_count_across_languages() {
+        let templates: [(&str, fn(&Strings) -> &'static str); 6] = [
+            ("upd_new_found", |s| s.upd_new_found),
+            ("upd_toast_new", |s| s.upd_toast_new),
+            ("upd_failed", |s| s.upd_failed),
+            ("upd_arrow_tip", |s| s.upd_arrow_tip),
+            ("upd_done", |s| s.upd_done),
+            ("upd_tray_new", |s| s.upd_tray_new),
+        ];
+        for (name, get) in templates {
+            let want = placeholders(get(Lang::Zh.strings()));
+            assert!(want >= 1, "{name}: 中文文案没有占位符");
+            for lang in Lang::ALL {
+                assert_eq!(
+                    placeholders(get(lang.strings())),
+                    want,
+                    "{name}: {} 语言的 {{}} 个数与中文不一致",
+                    lang.code()
+                );
+            }
+        }
+    }
+
+    /// 待机面板的版本行只有 132pt 宽:按字符宽度粗估(ASCII 0.55em、其余 1em),
+    /// 9.5pt 字号下超过 12em 就放不下,会被面板右边缘裁掉。
+    /// 宽度用 1/20 em 的整数累加,不拿浮点比边界
+    #[test]
+    fn panel_status_line_strings_stay_short() {
+        const LIMIT: usize = 12 * 20;
+        for lang in Lang::ALL {
+            let s = lang.strings();
+            for (name, text) in [
+                ("upd_retry", s.upd_retry.to_string()),
+                ("upd_done", fill(s.upd_done, &["v0.3.4"])),
+            ] {
+                let width: usize = text
+                    .chars()
+                    .map(|c| if c.is_ascii() { 11 } else { 20 })
+                    .sum();
+                assert!(width <= LIMIT, "{} {name} 太长,面板版本行放不下:{text}", lang.code());
+            }
+        }
+    }
+}

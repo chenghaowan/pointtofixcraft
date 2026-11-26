@@ -2,7 +2,7 @@
 //! 待机时窗口就是一个无边框小面板,激活时把同一个窗口拉成全屏,
 //! 并铺上进入瞬间冻结的显示器画面(不依赖窗口透明合成)。
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -35,8 +35,27 @@ use crate::ocr::{self, OcrError};
 use crate::tray::{self, TrayEvent};
 use crate::update::{self, UiState};
 
-pub const STANDBY_SIZE: Vec2 = Vec2::new(132.0, 134.0);
+/// 待机面板逻辑尺寸。高度 = 原有内容(标题行 + 两个按钮,内容底边在 115pt)
+/// 再加 6pt 间距、底部版本行 20pt(egui 0.37 给水平行的最小高度 interact_size.y)
+/// 和 5pt 底边距,合计 146。原来的 134 放不下版本行(实测贴底,带 ↑ 徽标还超 2pt)。
+/// 尺寸守卫(enforce_standby_size)和进出标注的窗口尺寸都从这一个常量推导;
+/// 真机量版本行实际矩形:POINTTOFIX_GEOM_LOG=1 看 `[geom] standby version_row=`
+pub const STANDBY_SIZE: Vec2 = Vec2::new(132.0, 146.0);
 const BAR_WIDTH: f32 = 96.0;
+/// 当前版本号(Cargo.toml 的 version;面板版本行 / 托盘提示 / 「关于」共用)
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 启动后多久做第一次自动版本检查
+const UPDATE_CHECK_DELAY: Duration = Duration::from_secs(2);
+/// 自动版本检查间隔:程序常驻托盘几天不退出,新版本要能自己冒出来
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// 升级重启后的「已升级到」确认在面板版本行上停留的时间
+const UPDATE_NOTE_FOR: Duration = Duration::from_secs(6);
+/// 面板版本行里「有新版本」↑ 徽标的底色(画笔蓝)
+const UPGRADE_ACCENT: Color32 = Color32::from_rgb(30, 136, 229);
+/// 升级重启后的确认文案颜色(盖勾章的绿)
+const UPGRADE_DONE: Color32 = Color32::from_rgb(34, 197, 94);
+/// 进程启动时刻(诊断日志的时间戳基准,见 App::uplog)
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 
 /// 左列画笔色 / 右列荧光笔色(对齐原版 5×2 布局)
 const PEN_COLORS: [Color32; 5] = [
@@ -182,12 +201,18 @@ pub struct App {
     mag_tex: Option<egui::TextureHandle>,
     /// 待机面板标题前的 logo(内嵌 assets/pointtofixcraft.png,首次待机帧解码)
     logo: Option<egui::TextureHandle>,
-    /// 应用内升级(设置 → 关于):检查/下载/就绪状态机
+    /// 应用内升级状态机(待机面板版本行 + 设置 → 关于)
     upd: UiState,
-    /// 当前这次检查是不是启动时的自动检查(自动检查失败保持沉默)
+    /// 当前这次检查是不是自动检查(启动 / 定时;自动检查失败保持沉默)
     upd_auto: bool,
-    /// 自动检查的触发时刻(每次会话一次;None = 已触发或不自动查)
+    /// 下一次自动检查的触发时刻(启动后 2 秒第一次,之后每隔 6 小时复查)
     upd_auto_at: Option<Instant>,
+    /// 升级重启完成后的确认文案 + 出现时刻(版本行上显示几秒)
+    upd_note: Option<(String, Instant)>,
+    /// 已发出替换重启、正等着进程退出:之后不再重复触发
+    restarting: bool,
+    /// 自检:POINTTOFIX_UPDATETEST=1 时,发现新版本后自动点一次 ↑(只点一次)
+    updtest_fired: bool,
     // 设置(语言 + 关于)
     show_settings: bool,
     lang: Lang,
@@ -309,14 +334,98 @@ struct RegionSel {
     cur: Pos2,
 }
 
+/// 待机面板底部版本行的内容,由升级状态推导(见 [`status_line`])
+#[derive(Clone, Debug, PartialEq)]
+enum StatusLine {
+    /// 只有当前版本
+    Version,
+    /// 发现新版本:↑ 一键升级徽标 + 新版本号
+    Upgrade(String),
+    /// 升级包下载中:徽标 + 百分比(总长未知时为 None)
+    Downloading(String, Option<u8>),
+    /// 升级失败:红字,点击重新检查(悬停看原因)
+    Failed(String),
+    /// 刚升级重启完:绿字「已升级到 vX」
+    Updated(String),
+}
+
+/// 升级状态 → 面板版本行。`progress` 是 update::snapshot() 的下载进度;
+/// `note` 是重启后的确认文案(没过期才传,优先于一切)。
+///
+/// Ready(下载完、等回到待机自动重启)在待机下只存在一帧,不单列:按普通版本行画。
+fn status_line(upd: &UiState, progress: &download::Progress, note: Option<&str>) -> StatusLine {
+    if let Some(msg) = note {
+        return StatusLine::Updated(msg.to_string());
+    }
+    match upd {
+        UiState::Available(info) => match progress.phase {
+            download::Phase::Connecting => StatusLine::Downloading(info.version.clone(), None),
+            download::Phase::Downloading => {
+                let percent = (progress.total > 0).then(|| {
+                    ((progress.received as f64 / progress.total as f64) * 100.0)
+                        .round()
+                        .clamp(0.0, 100.0) as u8
+                });
+                StatusLine::Downloading(info.version.clone(), percent)
+            }
+            // 其余(还没开始下载,或上次下载 Done/Failed/Cancelled 的残留):都是待点击的 ↑
+            _ => StatusLine::Upgrade(info.version.clone()),
+        },
+        UiState::Failed(msg) => StatusLine::Failed(msg.clone()),
+        _ => StatusLine::Version,
+    }
+}
+
+/// 托盘悬停提示:「PointToFix v0.3.4」,发现新版本时追加「 · 有新版本 v0.3.5」。
+/// 面板藏进托盘后,这里是唯一还能看到版本和升级提醒的地方。
+fn tray_tooltip_text(version: &str, new: Option<&str>, tr: &i18n::Strings) -> String {
+    let mut s = format!("PointToFix v{version}");
+    if let Some(v) = new {
+        s.push_str(" · ");
+        s.push_str(&i18n::fill(tr.upd_tray_new, &[v]));
+    }
+    s
+}
+
+/// 版本行里的 ↑ 徽标:圆形底 + 白色向上箭头。`clickable=false` 时只是个进度指示(下载中)。
+/// 命中区比图形大一圈:100% 缩放的副屏上面板只有 132px 宽,光秃秃的 13px 圆不好点。
+fn upgrade_badge(ui: &mut egui::Ui, clickable: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(18.0, 15.0),
+        if clickable { egui::Sense::click() } else { egui::Sense::hover() },
+    );
+    let bg = match (clickable, resp.hovered()) {
+        (false, _) => UPGRADE_ACCENT.gamma_multiply(0.45),
+        (true, true) => UPGRADE_ACCENT.gamma_multiply(0.8),
+        (true, false) => UPGRADE_ACCENT,
+    };
+    let d = 13.0;
+    let circle = Rect::from_center_size(rect.center(), egui::vec2(d, d));
+    ui.painter().circle_filled(circle.center(), d / 2.0, bg);
+    icons::draw(ui.painter(), Icon::Upgrade, circle.shrink(2.6), Color32::WHITE, bg);
+    if clickable {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    /// `start_hidden`:升级重启前面板藏在托盘的,新进程也藏着启动(见 update.rs)
+    pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
+        // 诊断日志的时间戳基准(见 uplog):越早初始化越准
+        let _ = PROCESS_START.set(Instant::now());
         cc.egui_ctx.set_visuals(egui::Visuals::light());
         load_cjk_font(&cc.egui_ctx);
         let (standby_px, bar_pos, debug_shot, lang, shot, bg_method, dark_light, signature) =
             load_ui_state();
         let tr = lang.strings();
-        let tray = tray::init(&cc.egui_ctx, tr.tray_show, tr.tray_exit);
+        let tray = tray::init(
+            &cc.egui_ctx,
+            tr.tray_show,
+            tr.tray_exit,
+            &tray_tooltip_text(VERSION, None, tr),
+        );
         if std::env::var("POINTTOFIX_GEOM_LOG").is_ok() {
             eprintln!("[geom] startup: tray.is_some()={}", tray.is_some());
         }
@@ -361,7 +470,12 @@ impl App {
             upd_auto: false,
             // 直入标注模式(START_ACTIVE)不自动检查:全屏演示中不弹提醒
             upd_auto_at: (std::env::var("POINTTOFIX_START_ACTIVE").is_err())
-                .then(|| Instant::now() + Duration::from_secs(2)),
+                .then(|| Instant::now() + UPDATE_CHECK_DELAY),
+            // 升级重启拉起的新进程:版本行上确认一句「已升级到 vX」
+            upd_note: update::is_post_restart()
+                .then(|| (i18n::fill(tr.upd_done, &[&format!("v{VERSION}")]), Instant::now())),
+            restarting: false,
+            updtest_fired: false,
             show_settings: false,
             lang,
             signature,
@@ -398,7 +512,7 @@ impl App {
             texttest_frames: 0,
             gallerytest_frames: 0,
             tray,
-            hidden: false,
+            hidden: start_hidden,
             show_gallery: false,
             gallery: gallery::GalleryUi::default(),
             viewer_open: false,
@@ -693,6 +807,8 @@ impl App {
         // 进入标注:关掉待机打开的画廊/全屏查看视口(独立视口随 show_gallery 消亡)
         self.show_gallery = false;
         self.viewer_open = false;
+        // 设置面板同理:待机的独立视口随 show_settings 消亡,标注态也不弹窗
+        self.show_settings = false;
         // 只标注「开始标注」按钮所在的那块显示器。按钮在待机面板上,
         // 用面板中心的物理坐标找显示器;拿不到就退鼠标位置,再退主屏。
         let ppp = ctx.pixels_per_point();
@@ -907,6 +1023,8 @@ impl App {
                         ));
                     }
                 }
+                // 标题文字的左边缘:底部版本行按它缩进,上下两行左对齐
+                let mut title_left = 0.0;
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);
                     if let Some(tex) = self.logo.as_ref() {
@@ -914,7 +1032,34 @@ impl App {
                             egui::Image::new(tex).fit_to_exact_size(egui::vec2(14.0, 14.0)),
                         );
                     }
-                    ui.label(egui::RichText::new("PointToFix").strong().size(12.0));
+                    let title = ui.label(egui::RichText::new("PointToFix").strong().size(12.0));
+                    title_left = title.rect.left();
+                    // 标题旁的齿轮:直接打开设置面板(与 Ctrl+I / 工具条按钮共用 show_settings)
+                    let (gear_rect, gear) =
+                        ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                    let gear_bg = if gear.hovered() { HOVER_FILL } else { Color32::TRANSPARENT };
+                    if gear.hovered() {
+                        ui.painter().rect_filled(gear_rect, 4.0, gear_bg);
+                    }
+                    icons::draw(
+                        ui.painter(),
+                        Icon::Settings,
+                        gear_rect.shrink(2.5),
+                        DARK_TEXT,
+                        gear_bg,
+                    );
+                    let gear = gear.on_hover_text(tr.tool_settings);
+                    if gear.clicked() {
+                        // 再点一下收起(设置视口自身也有 ×),与工具条设置按钮的开关行为一致
+                        self.show_settings = !self.show_settings;
+                        // 输入排查:齿轮点击回执(GEOM_LOG)
+                        if std::env::var("POINTTOFIX_GEOM_LOG").is_ok() {
+                            eprintln!(
+                                "[geom] gear clicked rect={gear_rect:?} -> show_settings={}",
+                                self.show_settings
+                            );
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(2.0);
                         let close = ui.add_sized(
@@ -925,18 +1070,23 @@ impl App {
                         if std::env::var("POINTTOFIX_GEOM_LOG").is_ok() {
                             let in_window = ui.input(|i| {
                                 i.pointer.latest_pos().is_some_and(|p| {
-                                    p.x >= 0.0 && p.y >= 0.0 && p.x <= 132.0 && p.y <= 134.0
+                                    p.x >= 0.0 && p.y >= 0.0
+                                        && p.x <= STANDBY_SIZE.x
+                                        && p.y <= STANDBY_SIZE.y
                                 })
                             });
                             let any_down = ui.input(|i| i.pointer.any_down());
                             if in_window && (any_down || close.hovered() || grip.hovered()) {
                                 let p = ui.input(|i| i.pointer.latest_pos());
                                 eprintln!(
-                                    "[geom] standby pointer={p:?} down={any_down} close.rect={:?} close.hovered={} close.clicked={} grip.rect={:?}",
+                                    "[geom] standby pointer={p:?} down={any_down} close.rect={:?} close.hovered={} close.clicked={} grip.rect={:?} gear.rect={:?} gear.hovered={} gear.clicked={}",
                                     close.rect,
                                     close.hovered(),
                                     close.clicked(),
                                     grip.rect,
+                                    gear.rect,
+                                    gear.hovered(),
+                                    gear.clicked(),
                                 );
                             }
                         }
@@ -976,6 +1126,9 @@ impl App {
                         self.show_gallery = true;
                     }
                 });
+                // 底部版本行:常显当前版本;有新版本时变成 ↑ 一键升级入口
+                ui.add_space(6.0);
+                self.version_line_ui(ui, title_left);
             });
         // 记录待机面板位置(拖动后跨启动保留)。存物理像素:面板挪到不同 DPI 的屏幕后
         // 逻辑坐标会随窗口 DPI 缩放,存逻辑值下次启动就会漂。
@@ -990,6 +1143,86 @@ impl App {
                     self.save_state();
                 }
             }
+        }
+    }
+
+    /// 待机面板底部版本行,左边缘对齐到标题文字(`title_left`)。内容按 [`status_line`]
+    /// 推导:平时只有版本号;发现新版本后出现 ↑ 徽标,点一下就下载 → 回到待机自动
+    /// 替换重启(一键升级);下载中显示百分比;失败显示红字,点击重新检查。
+    fn version_line_ui(&mut self, ui: &mut egui::Ui, title_left: f32) {
+        let tr = self.lang.strings();
+        let geom_log = std::env::var("POINTTOFIX_GEOM_LOG").is_ok();
+        // 重启后的确认文案到点要自己消失:待机帧率很低(~2s/帧),期间补一个心跳
+        let note = self
+            .upd_note
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < UPDATE_NOTE_FOR)
+            .map(|(msg, _)| msg.clone());
+        if note.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(300));
+        }
+        let line = status_line(&self.upd, &update::snapshot(), note.as_deref());
+        let current = format!("v{VERSION}");
+        let text = |s: String, color: Color32| egui::RichText::new(s).size(9.5).color(color);
+        let mut activate = false;
+        // 版本行里各控件矩形的并集(埋点用):每个控件的 Response 过一遍记下矩形
+        let mut row_rect = Rect::NOTHING;
+        let mut track = |resp: egui::Response| -> egui::Response {
+            row_rect = row_rect.union(resp.rect);
+            resp
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            // egui 0.37 的水平布局没有「水平居中」(horizontal_centered 只是垂直居中),
+            // 所以按标题文字的起始 x 手动缩进,让版本行和顶部的 "PointToFix" 左对齐
+            ui.add_space((title_left - ui.cursor().left()).max(0.0));
+            match line {
+                StatusLine::Version => {
+                    track(ui.label(egui::RichText::new(current).size(9.5).weak()));
+                }
+                StatusLine::Updated(msg) => {
+                    track(ui.label(text(msg, UPGRADE_DONE)));
+                }
+                StatusLine::Upgrade(version) => {
+                    track(ui.label(egui::RichText::new(current).size(9.5).weak()));
+                    let tip = i18n::fill(tr.upd_arrow_tip, &[&version]);
+                    if track(upgrade_badge(ui, true)).on_hover_text(tip).clicked() {
+                        activate = true;
+                    }
+                    track(ui.label(text(version, UPGRADE_ACCENT).strong()));
+                }
+                StatusLine::Downloading(_version, percent) => {
+                    track(ui.label(egui::RichText::new(current).size(9.5).weak()));
+                    track(upgrade_badge(ui, false)).on_hover_text(tr.upd_downloading_tip);
+                    let pct = percent.map_or_else(|| "…".to_string(), |p| format!("{p}%"));
+                    track(ui.label(text(pct, UPGRADE_ACCENT)));
+                }
+                StatusLine::Failed(err) => {
+                    let resp = track(
+                        ui.label(text(tr.upd_retry.to_string(), RED)).on_hover_text(err),
+                    );
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.upd_auto = false;
+                        self.upd = UiState::Checking;
+                        update::start_check();
+                    }
+                }
+            }
+        });
+        if activate {
+            self.start_upgrade();
+        }
+        // 版本行挤在面板底部(高度是算好的,见 STANDBY_SIZE):留个埋点量版本行
+        // 实际矩形和内容底边,改了面板布局时能马上看出有没有超出
+        if geom_log && (self.geom_log_frames <= 40 || self.geom_log_frames % 120 == 1) {
+            eprintln!(
+                "[geom] standby version_row={:?} content_bottom={:.1}/{:.0} note_shown={} upd={:?}",
+                row_rect,
+                ui.cursor().top(),
+                STANDBY_SIZE.y,
+                note.is_some(),
+                self.upd
+            );
         }
     }
 
@@ -1744,6 +1977,400 @@ impl App {
 
     // ---------- 设置(语言 / 存图格式与清晰度 / 关于) ----------
 
+    /// 设置面板内容:语言 / 存图格式与清晰度 / 去背 / OCR / 模型下载 / 签名章 / 关于。
+    /// 标注态的 egui::Window 与待机态的独立视口两条路共用;
+    /// 返回(关闭请求, 语言已变, 调试开关已变)。
+    fn settings_panel(&mut self, ui: &mut egui::Ui) -> (bool, bool, bool) {
+        let tr = self.lang.strings();
+        let mut close = false;
+        let mut lang_changed = false;
+        let mut debug_changed = false;
+        // 语言:选中后立即生效并持久化
+        ui.horizontal(|ui| {
+            ui.label(tr.language_label);
+            egui::ComboBox::from_id_salt("settings_lang")
+                .selected_text(self.lang.native_name())
+                .show_ui(ui, |ui| {
+                    for lang in Lang::ALL {
+                        if ui
+                            .selectable_value(&mut self.lang, lang, lang.native_name())
+                            .changed()
+                        {
+                            lang_changed = true;
+                        }
+                    }
+                });
+        });
+        ui.separator();
+        // 存图格式与清晰度:改动即持久化(下次启动沿用)
+        ui.label(egui::RichText::new(tr.shot_heading).strong());
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(tr.format_label);
+            egui::ComboBox::from_id_salt("settings_format")
+                .selected_text(match self.shot.format {
+                    ShotFormat::Webp => tr.format_webp,
+                    ShotFormat::Png => tr.format_png,
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.shot.format, ShotFormat::Webp, tr.format_webp);
+                    ui.selectable_value(&mut self.shot.format, ShotFormat::Png, tr.format_png);
+                });
+        });
+        // 清晰度只对 WebP 有损编码有意义;PNG 与 WebP 无损都是画质不变的压缩
+        let webp = self.shot.format == ShotFormat::Webp;
+        let quality_enabled = webp && !self.shot.lossless;
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(quality_enabled, |ui| {
+                ui.label(tr.quality_label);
+                ui.add(egui::Slider::new(&mut self.shot.quality, 1..=100));
+            });
+            ui.add_enabled_ui(webp, |ui| {
+                ui.checkbox(&mut self.shot.lossless, tr.lossless_checkbox);
+            });
+        });
+        ui.label(egui::RichText::new(tr.quality_tip).weak());
+        ui.separator();
+        // 选区去背:键控 / ISNet ONNX 模型 / 自动回退
+        ui.label(egui::RichText::new(tr.bg_heading).strong());
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(tr.bg_method_label);
+            egui::ComboBox::from_id_salt("settings_bg_method")
+                .selected_text(match self.bg_method {
+                    BgMethod::Auto => tr.bg_method_auto,
+                    BgMethod::Keying => tr.bg_method_keying,
+                    BgMethod::Isnet => tr.bg_method_isnet,
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.bg_method,
+                        BgMethod::Auto,
+                        tr.bg_method_auto,
+                    );
+                    ui.selectable_value(
+                        &mut self.bg_method,
+                        BgMethod::Keying,
+                        tr.bg_method_keying,
+                    );
+                    ui.selectable_value(
+                        &mut self.bg_method,
+                        BgMethod::Isnet,
+                        tr.bg_method_isnet,
+                    );
+                });
+        });
+        // 推理全部在进程内完成:去背 ISNet、OCR PP-OCRv5,随程序退出释放
+        match isnet::find_model() {
+            Some(path) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("isnet.onnx");
+                ui.label(
+                    egui::RichText::new(i18n::fill(tr.bg_model_found, &[name]))
+                        .weak(),
+                )
+                .on_hover_text(path.display().to_string());
+            }
+            None => {
+                ui.label(egui::RichText::new(tr.bg_model_missing).color(RED));
+            }
+        }
+        match isnet::find_dll() {
+            Some(_) => {
+                ui.label(egui::RichText::new(tr.bg_runtime_found).weak());
+            }
+            None => {
+                ui.label(egui::RichText::new(tr.bg_runtime_missing).color(RED));
+            }
+        }
+        ui.label(egui::RichText::new(tr.bg_model_tip).weak());
+        let mut dark = self.dark_light;
+        if ui.checkbox(&mut dark, tr.bg_dark_light_checkbox).changed() {
+            self.dark_light = dark;
+        }
+        ui.separator();
+        // OCR 文字识别:模型状态(识别由工具条按钮手动触发,只认标注内容)
+        ui.label(egui::RichText::new(tr.ocr_heading).strong());
+        ui.add_space(2.0);
+        match ocr::find_det() {
+            Some(p) => ui.label(egui::RichText::new(i18n::fill(
+                tr.ocr_det_found,
+                &[p.file_name().and_then(|n| n.to_str()).unwrap_or("det.onnx")],
+            ))
+            .weak()),
+            None => ui.label(egui::RichText::new(tr.ocr_det_missing).color(RED)),
+        };
+        match ocr::find_rec() {
+            Some(p) => ui.label(egui::RichText::new(i18n::fill(
+                tr.ocr_rec_found,
+                &[p.file_name().and_then(|n| n.to_str()).unwrap_or("rec.onnx")],
+            ))
+            .weak()),
+            None => ui.label(egui::RichText::new(tr.ocr_rec_missing).color(RED)),
+        };
+        match ocr::find_dict() {
+            Some(p) => ui.label(egui::RichText::new(i18n::fill(
+                tr.ocr_dict_found,
+                &[p.file_name().and_then(|n| n.to_str()).unwrap_or("dict.txt")],
+            ))
+            .weak()),
+            None => ui.label(egui::RichText::new(tr.ocr_dict_missing).color(RED)),
+        };
+        // OCR 与去背共用同一个 onnxruntime.dll:缺失时这里也要亮红灯,
+        // 否则用户只会在框选后收到一句报错 toast,不知道缺的是什么
+        match isnet::find_dll() {
+            Some(_) => ui.label(egui::RichText::new(tr.bg_runtime_found).weak()),
+            None => ui.label(egui::RichText::new(tr.bg_runtime_missing).color(RED)),
+        };
+        ui.separator();
+        // 模型下载:魔搭(默认,国内直连)/ HuggingFace;完成自动被发现
+        ui.label(egui::RichText::new(tr.dl_heading).strong());
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(tr.dl_source_label);
+            egui::ComboBox::from_id_salt("settings_dl_source")
+                .selected_text(match self.dl_source {
+                    Source::ModelScope => tr.dl_source_ms,
+                    Source::HuggingFace => tr.dl_source_hf,
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.dl_source, Source::ModelScope, tr.dl_source_ms);
+                    ui.selectable_value(&mut self.dl_source, Source::HuggingFace, tr.dl_source_hf);
+                });
+        });
+        let snap = download::snapshot();
+        for (kind, name) in [
+            (ModelKind::IsnetFp16, tr.dl_name_isnet),
+            (ModelKind::IsnetFp32, tr.dl_name_isnet32),
+            (ModelKind::OcrDet, tr.dl_name_ocr_det),
+            (ModelKind::OcrRec, tr.dl_name_ocr_rec),
+            (ModelKind::OcrDict, tr.dl_name_ocr_dict),
+        ] {
+            let prog = snap
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .map(|(_, p)| p.clone());
+            // 该文件已在搜索路径里就绪:不显示下载按钮,只在行尾标注
+            let ready = match kind {
+                ModelKind::IsnetFp16 | ModelKind::IsnetFp32 => {
+                    isnet::find_in_dirs(kind.file_name()).is_some()
+                }
+                ModelKind::OcrDet => ocr::find_det().is_some(),
+                ModelKind::OcrRec => ocr::find_rec().is_some(),
+                ModelKind::OcrDict => ocr::find_dict().is_some(),
+            };
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(name).weak().small());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ready {
+                        ui.label(egui::RichText::new(tr.dl_ready).weak().small());
+                    } else {
+                        let busy = matches!(
+                            prog.as_ref().map(|p| p.phase),
+                            Some(download::Phase::Queued | download::Phase::Connecting | download::Phase::Downloading)
+                        );
+                        if busy {
+                            if ui.small_button(tr.dl_cancel).clicked() {
+                                download::cancel(kind);
+                            }
+                        } else if ui.small_button(tr.dl_download).clicked() {
+                            self.dl_seen.retain(|k| *k != kind);
+                            download::start(kind, self.dl_source);
+                        }
+                    }
+                });
+            });
+            if let Some(p) = prog {
+                match p.phase {
+                    download::Phase::Downloading => {
+                        let frac = if p.total > 0 {
+                            p.received as f32 / p.total as f32
+                        } else {
+                            0.0
+                        };
+                        let label = format!(
+                            "{:.1} / {:.1} MB",
+                            p.received as f64 / 1e6,
+                            p.total as f64 / 1e6
+                        );
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .show_percentage()
+                                .text(label),
+                        );
+                    }
+                    download::Phase::Connecting | download::Phase::Queued => {
+                        ui.label(egui::RichText::new(tr.dl_connecting).weak().small());
+                    }
+                    download::Phase::Done => {
+                        ui.label(egui::RichText::new(i18n::fill(tr.dl_done, &[kind.file_name()])).small());
+                    }
+                    download::Phase::Failed => {
+                        ui.label(egui::RichText::new(i18n::fill(
+                            tr.dl_failed,
+                            &[p.error.as_deref().unwrap_or("?")],
+                        ))
+                        .small()
+                        .color(RED));
+                    }
+                    download::Phase::Cancelled => {
+                        ui.label(egui::RichText::new(tr.dl_cancelled).weak().small());
+                    }
+                }
+            }
+        }
+        ui.label(egui::RichText::new(tr.dl_dll_tip).weak().small());
+        ui.separator();
+        // 签名章:改动即持久化(下次启动沿用)
+        ui.label(egui::RichText::new(tr.signature_heading).strong());
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(tr.signature_label);
+            let resp = ui.add_sized(
+                [360.0, 24.0],
+                egui::TextEdit::singleline(&mut self.signature),
+            );
+            if resp.changed() {
+                self.signature = self.signature.replace('\n', " ");
+                self.save_state();
+            }
+        });
+        ui.label(
+            egui::RichText::new(tr.tool_signature).weak(),
+        );
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            if ui.button(tr.sig_draw_btn).clicked() {
+                self.sig_editor = Some(SigEditor { strokes: Vec::new(), drawing: false });
+            }
+            if self.hand_signature.is_some() {
+                ui.label(egui::RichText::new(tr.tool_hand_signature).weak());
+            }
+        });
+        ui.add_space(4.0);
+        let mut dbg = self.debug_shot;
+        if ui.checkbox(&mut dbg, tr.debug_checkbox).changed() {
+            self.debug_shot = dbg;
+            debug_changed = true;
+        }
+        ui.separator();
+        ui.label(egui::RichText::new(tr.about_heading).strong());
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(format!("PointToFix v{VERSION}"))
+                .strong()
+                .size(18.0),
+        );
+        ui.label(tr.app_desc);
+        ui.add_space(4.0);
+        // 应用内升级:检查更新按钮 + 状态/进度(照模型下载行的样式)
+        ui.horizontal(|ui| {
+            let state = self.upd.clone();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                match state {
+                    UiState::Checking => {
+                        ui.spinner();
+                        ui.label(egui::RichText::new(tr.upd_checking).weak().small());
+                    }
+                    UiState::Available(info) => {
+                        let version = info.version.clone();
+                        let p = update::snapshot();
+                        match p.phase {
+                            download::Phase::Downloading
+                            | download::Phase::Connecting => {
+                                if ui.small_button(tr.dl_cancel).clicked() {
+                                    update::cancel_download();
+                                }
+                                let frac = if p.total > 0 {
+                                    p.received as f32 / p.total as f32
+                                } else {
+                                    0.0
+                                };
+                                let label = format!(
+                                    "{:.1} / {:.1} MB",
+                                    p.received as f64 / 1e6,
+                                    p.total as f64 / 1e6
+                                );
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_width(150.0)
+                                        .show_percentage()
+                                        .text(label),
+                                );
+                            }
+                            _ => {
+                                // 一键升级:下载完自动替换重启(还在标注中就等回到待机)
+                                let tip = tr.upd_apply_tip;
+                                if ui
+                                    .small_button(tr.upd_download_btn)
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    self.start_upgrade();
+                                }
+                                ui.label(egui::RichText::new(i18n::fill(
+                                    tr.upd_new_found,
+                                    &[&version],
+                                ))
+                                .strong());
+                            }
+                        }
+                    }
+                    UiState::Ready(info) => {
+                        // 升级包已下载好。待机下 poll_update 会自动替换重启,这个按钮是给
+                        // 还在标注中、不想等回到待机的人准备的(点了当前标注就不在了)
+                        let version = info.version;
+                        if ui
+                            .small_button(tr.upd_apply_btn)
+                            .on_hover_text(tr.upd_ready)
+                            .clicked()
+                        {
+                            self.restart_now(ui.ctx());
+                        }
+                        ui.label(
+                            egui::RichText::new(i18n::fill(tr.upd_new_found, &[&version])).strong(),
+                        );
+                    }
+                    state_rest => {
+                        // Idle / UpToDate / Failed:按钮 + 附加状态文本
+                        if ui.small_button(tr.upd_check_btn).clicked() {
+                            self.upd_auto = false;
+                            self.upd = UiState::Checking;
+                            update::start_check();
+                        }
+                        match state_rest {
+                            UiState::UpToDate => {
+                                ui.label(
+                                    egui::RichText::new(tr.upd_uptodate).weak().small(),
+                                );
+                            }
+                            UiState::Failed(msg) => {
+                                ui.label(
+                                    egui::RichText::new(msg).small().color(RED),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            });
+        });
+        ui.label(egui::RichText::new(tr.shortcuts).weak());
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new(tr.tips).weak());
+        ui.add_space(6.0);
+        if ui
+            .add_sized([ui.available_width(), 26.0], egui::Button::new(tr.close))
+            .clicked()
+        {
+            close = true;
+        }
+        (close, lang_changed, debug_changed)
+    }
+
+    /// 标注模式:设置面板是全屏覆盖视口里的 egui::Window 浮窗。
     fn settings_ui(&mut self, ctx: &Context) {
         if !self.show_settings {
             return;
@@ -1752,13 +2379,11 @@ impl App {
         let screen = self.screen_logical(ctx);
         let (lw, lh) = (screen.x, screen.y);
         let mut open = true;
-        let mut close = false;
-        let mut lang_changed = false;
-        let mut debug_changed = false;
         // 窗口关闭后再比对,判断存图/去背设置是否需要落盘
         let shot_before = self.shot;
         let bg_before = self.bg_method;
         let dark_before = self.dark_light;
+        let mut panel = (false, false, false);
         egui::Window::new(tr.settings_title)
             // 标题随语言变化,固定 Id 让窗口位置/状态不因切语言重置
             .id(Id::unique("settings"))
@@ -1773,393 +2398,82 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_min_width(500.0);
                 ui.set_max_width(500.0);
-                // 语言:选中后立即生效并持久化
-                ui.horizontal(|ui| {
-                    ui.label(tr.language_label);
-                    egui::ComboBox::from_id_salt("settings_lang")
-                        .selected_text(self.lang.native_name())
-                        .show_ui(ui, |ui| {
-                            for lang in Lang::ALL {
-                                if ui
-                                    .selectable_value(&mut self.lang, lang, lang.native_name())
-                                    .changed()
-                                {
-                                    lang_changed = true;
-                                }
-                            }
-                        });
-                });
-                ui.separator();
-                // 存图格式与清晰度:改动即持久化(下次启动沿用)
-                ui.label(egui::RichText::new(tr.shot_heading).strong());
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.label(tr.format_label);
-                    egui::ComboBox::from_id_salt("settings_format")
-                        .selected_text(match self.shot.format {
-                            ShotFormat::Webp => tr.format_webp,
-                            ShotFormat::Png => tr.format_png,
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.shot.format, ShotFormat::Webp, tr.format_webp);
-                            ui.selectable_value(&mut self.shot.format, ShotFormat::Png, tr.format_png);
-                        });
-                });
-                // 清晰度只对 WebP 有损编码有意义;PNG 与 WebP 无损都是画质不变的压缩
-                let webp = self.shot.format == ShotFormat::Webp;
-                let quality_enabled = webp && !self.shot.lossless;
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(quality_enabled, |ui| {
-                        ui.label(tr.quality_label);
-                        ui.add(egui::Slider::new(&mut self.shot.quality, 1..=100));
-                    });
-                    ui.add_enabled_ui(webp, |ui| {
-                        ui.checkbox(&mut self.shot.lossless, tr.lossless_checkbox);
-                    });
-                });
-                ui.label(egui::RichText::new(tr.quality_tip).weak());
-                ui.separator();
-                // 选区去背:键控 / ISNet ONNX 模型 / 自动回退
-                ui.label(egui::RichText::new(tr.bg_heading).strong());
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.label(tr.bg_method_label);
-                    egui::ComboBox::from_id_salt("settings_bg_method")
-                        .selected_text(match self.bg_method {
-                            BgMethod::Auto => tr.bg_method_auto,
-                            BgMethod::Keying => tr.bg_method_keying,
-                            BgMethod::Isnet => tr.bg_method_isnet,
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.bg_method,
-                                BgMethod::Auto,
-                                tr.bg_method_auto,
-                            );
-                            ui.selectable_value(
-                                &mut self.bg_method,
-                                BgMethod::Keying,
-                                tr.bg_method_keying,
-                            );
-                            ui.selectable_value(
-                                &mut self.bg_method,
-                                BgMethod::Isnet,
-                                tr.bg_method_isnet,
-                            );
-                        });
-                });
-                // 推理全部在进程内完成:去背 ISNet、OCR PP-OCRv5,随程序退出释放
-                match isnet::find_model() {
-                    Some(path) => {
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("isnet.onnx");
-                        ui.label(
-                            egui::RichText::new(i18n::fill(tr.bg_model_found, &[name]))
-                                .weak(),
-                        )
-                        .on_hover_text(path.display().to_string());
-                    }
-                    None => {
-                        ui.label(egui::RichText::new(tr.bg_model_missing).color(RED));
-                    }
-                }
-                match isnet::find_dll() {
-                    Some(_) => {
-                        ui.label(egui::RichText::new(tr.bg_runtime_found).weak());
-                    }
-                    None => {
-                        ui.label(egui::RichText::new(tr.bg_runtime_missing).color(RED));
-                    }
-                }
-                ui.label(egui::RichText::new(tr.bg_model_tip).weak());
-                let mut dark = self.dark_light;
-                if ui.checkbox(&mut dark, tr.bg_dark_light_checkbox).changed() {
-                    self.dark_light = dark;
-                }
-                ui.separator();
-                // OCR 文字识别:模型状态(识别由工具条按钮手动触发,只认标注内容)
-                ui.label(egui::RichText::new(tr.ocr_heading).strong());
-                ui.add_space(2.0);
-                match ocr::find_det() {
-                    Some(p) => ui.label(egui::RichText::new(i18n::fill(
-                        tr.ocr_det_found,
-                        &[p.file_name().and_then(|n| n.to_str()).unwrap_or("det.onnx")],
-                    ))
-                    .weak()),
-                    None => ui.label(egui::RichText::new(tr.ocr_det_missing).color(RED)),
-                };
-                match ocr::find_rec() {
-                    Some(p) => ui.label(egui::RichText::new(i18n::fill(
-                        tr.ocr_rec_found,
-                        &[p.file_name().and_then(|n| n.to_str()).unwrap_or("rec.onnx")],
-                    ))
-                    .weak()),
-                    None => ui.label(egui::RichText::new(tr.ocr_rec_missing).color(RED)),
-                };
-                match ocr::find_dict() {
-                    Some(p) => ui.label(egui::RichText::new(i18n::fill(
-                        tr.ocr_dict_found,
-                        &[p.file_name().and_then(|n| n.to_str()).unwrap_or("dict.txt")],
-                    ))
-                    .weak()),
-                    None => ui.label(egui::RichText::new(tr.ocr_dict_missing).color(RED)),
-                };
-                // OCR 与去背共用同一个 onnxruntime.dll:缺失时这里也要亮红灯,
-                // 否则用户只会在框选后收到一句报错 toast,不知道缺的是什么
-                match isnet::find_dll() {
-                    Some(_) => ui.label(egui::RichText::new(tr.bg_runtime_found).weak()),
-                    None => ui.label(egui::RichText::new(tr.bg_runtime_missing).color(RED)),
-                };
-                ui.separator();
-                // 模型下载:魔搭(默认,国内直连)/ HuggingFace;完成自动被发现
-                ui.label(egui::RichText::new(tr.dl_heading).strong());
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.label(tr.dl_source_label);
-                    egui::ComboBox::from_id_salt("settings_dl_source")
-                        .selected_text(match self.dl_source {
-                            Source::ModelScope => tr.dl_source_ms,
-                            Source::HuggingFace => tr.dl_source_hf,
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.dl_source, Source::ModelScope, tr.dl_source_ms);
-                            ui.selectable_value(&mut self.dl_source, Source::HuggingFace, tr.dl_source_hf);
-                        });
-                });
-                let snap = download::snapshot();
-                for (kind, name) in [
-                    (ModelKind::IsnetFp16, tr.dl_name_isnet),
-                    (ModelKind::IsnetFp32, tr.dl_name_isnet32),
-                    (ModelKind::OcrDet, tr.dl_name_ocr_det),
-                    (ModelKind::OcrRec, tr.dl_name_ocr_rec),
-                    (ModelKind::OcrDict, tr.dl_name_ocr_dict),
-                ] {
-                    let prog = snap
-                        .iter()
-                        .find(|(k, _)| *k == kind)
-                        .map(|(_, p)| p.clone());
-                    // 该文件已在搜索路径里就绪:不显示下载按钮,只在行尾标注
-                    let ready = match kind {
-                        ModelKind::IsnetFp16 | ModelKind::IsnetFp32 => {
-                            isnet::find_in_dirs(kind.file_name()).is_some()
-                        }
-                        ModelKind::OcrDet => ocr::find_det().is_some(),
-                        ModelKind::OcrRec => ocr::find_rec().is_some(),
-                        ModelKind::OcrDict => ocr::find_dict().is_some(),
-                    };
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(name).weak().small());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ready {
-                                ui.label(egui::RichText::new(tr.dl_ready).weak().small());
-                            } else {
-                                let busy = matches!(
-                                    prog.as_ref().map(|p| p.phase),
-                                    Some(download::Phase::Queued | download::Phase::Connecting | download::Phase::Downloading)
-                                );
-                                if busy {
-                                    if ui.small_button(tr.dl_cancel).clicked() {
-                                        download::cancel(kind);
-                                    }
-                                } else if ui.small_button(tr.dl_download).clicked() {
-                                    self.dl_seen.retain(|k| *k != kind);
-                                    download::start(kind, self.dl_source);
-                                }
-                            }
-                        });
-                    });
-                    if let Some(p) = prog {
-                        match p.phase {
-                            download::Phase::Downloading => {
-                                let frac = if p.total > 0 {
-                                    p.received as f32 / p.total as f32
-                                } else {
-                                    0.0
-                                };
-                                let label = format!(
-                                    "{:.1} / {:.1} MB",
-                                    p.received as f64 / 1e6,
-                                    p.total as f64 / 1e6
-                                );
-                                ui.add(
-                                    egui::ProgressBar::new(frac)
-                                        .show_percentage()
-                                        .text(label),
-                                );
-                            }
-                            download::Phase::Connecting | download::Phase::Queued => {
-                                ui.label(egui::RichText::new(tr.dl_connecting).weak().small());
-                            }
-                            download::Phase::Done => {
-                                ui.label(egui::RichText::new(i18n::fill(tr.dl_done, &[kind.file_name()])).small());
-                            }
-                            download::Phase::Failed => {
-                                ui.label(egui::RichText::new(i18n::fill(
-                                    tr.dl_failed,
-                                    &[p.error.as_deref().unwrap_or("?")],
-                                ))
-                                .small()
-                                .color(RED));
-                            }
-                            download::Phase::Cancelled => {
-                                ui.label(egui::RichText::new(tr.dl_cancelled).weak().small());
-                            }
-                        }
-                    }
-                }
-                ui.label(egui::RichText::new(tr.dl_dll_tip).weak().small());
-                ui.separator();
-                // 签名章:改动即持久化(下次启动沿用)
-                ui.label(egui::RichText::new(tr.signature_heading).strong());
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.label(tr.signature_label);
-                    let resp = ui.add_sized(
-                        [360.0, 24.0],
-                        egui::TextEdit::singleline(&mut self.signature),
-                    );
-                    if resp.changed() {
-                        self.signature = self.signature.replace('\n', " ");
-                        self.save_state();
-                    }
-                });
-                ui.label(
-                    egui::RichText::new(tr.tool_signature).weak(),
-                );
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    if ui.button(tr.sig_draw_btn).clicked() {
-                        self.sig_editor = Some(SigEditor { strokes: Vec::new(), drawing: false });
-                    }
-                    if self.hand_signature.is_some() {
-                        ui.label(egui::RichText::new(tr.tool_hand_signature).weak());
-                    }
-                });
-                ui.add_space(4.0);
-                let mut dbg = self.debug_shot;
-                if ui.checkbox(&mut dbg, tr.debug_checkbox).changed() {
-                    self.debug_shot = dbg;
-                    debug_changed = true;
-                }
-                ui.separator();
-                ui.label(egui::RichText::new(tr.about_heading).strong());
-                ui.add_space(2.0);
-                ui.label(
-                    egui::RichText::new(format!("PointToFix v{}", env!("CARGO_PKG_VERSION")))
-                        .strong()
-                        .size(18.0),
-                );
-                ui.label(tr.app_desc);
-                ui.add_space(4.0);
-                // 应用内升级:检查更新按钮 + 状态/进度(照模型下载行的样式)
-                ui.horizontal(|ui| {
-                    let state = self.upd.clone();
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        match state {
-                            UiState::Checking => {
-                                ui.spinner();
-                                ui.label(egui::RichText::new(tr.upd_checking).weak().small());
-                            }
-                            UiState::Available(info) => {
-                                let version = info.version.clone();
-                                let p = update::snapshot();
-                                match p.phase {
-                                    download::Phase::Downloading
-                                    | download::Phase::Connecting => {
-                                        if ui.small_button(tr.dl_cancel).clicked() {
-                                            update::cancel_download();
-                                        }
-                                        let frac = if p.total > 0 {
-                                            p.received as f32 / p.total as f32
-                                        } else {
-                                            0.0
-                                        };
-                                        let label = format!(
-                                            "{:.1} / {:.1} MB",
-                                            p.received as f64 / 1e6,
-                                            p.total as f64 / 1e6
-                                        );
-                                        ui.add(
-                                            egui::ProgressBar::new(frac)
-                                                .desired_width(150.0)
-                                                .show_percentage()
-                                                .text(label),
-                                        );
-                                    }
-                                    _ => {
-                                        if ui.small_button(tr.upd_download_btn).clicked() {
-                                            update::start_download(info);
-                                        }
-                                        ui.label(egui::RichText::new(i18n::fill(
-                                            tr.upd_new_found,
-                                            &[&version],
-                                        ))
-                                        .strong());
-                                    }
-                                }
-                            }
-                            UiState::Ready(info) => {
-                                // 一键升级:替换 exe + 重启;成功即退出,失败留在面板上
-                                if ui
-                                    .small_button(tr.upd_apply_btn)
-                                    .on_hover_text(tr.upd_apply_tip)
-                                    .clicked()
-                                {
-                                    match update::apply_and_restart() {
-                                        Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
-                                        Err(e) => {
-                                            self.upd = UiState::Failed(i18n::fill(
-                                                tr.upd_failed,
-                                                &[&e],
-                                            ));
-                                        }
-                                    }
-                                }
-                                ui.label(egui::RichText::new(i18n::fill(
-                                    tr.upd_new_found,
-                                    &[&info.version],
-                                ))
-                                .strong());
-                            }
-                            state_rest => {
-                                // Idle / UpToDate / Failed:按钮 + 附加状态文本
-                                if ui.small_button(tr.upd_check_btn).clicked() {
-                                    self.upd_auto = false;
-                                    self.upd = UiState::Checking;
-                                    update::start_check();
-                                }
-                                match state_rest {
-                                    UiState::UpToDate => {
-                                        ui.label(
-                                            egui::RichText::new(tr.upd_uptodate).weak().small(),
-                                        );
-                                    }
-                                    UiState::Failed(msg) => {
-                                        ui.label(
-                                            egui::RichText::new(msg).small().color(RED),
-                                        );
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    });
-                });
-                ui.label(egui::RichText::new(tr.shortcuts).weak());
-                ui.add_space(2.0);
-                ui.label(egui::RichText::new(tr.tips).weak());
-                ui.add_space(6.0);
-                if ui
-                    .add_sized([ui.available_width(), 26.0], egui::Button::new(tr.close))
-                    .clicked()
-                {
-                    close = true;
-                }
+                panel = self.settings_panel(ui);
             });
+        let (close, lang_changed, debug_changed) = panel;
         if close || !open {
             self.show_settings = false;
+        }
+        self.settings_persist(lang_changed, debug_changed, shot_before, bg_before, dark_before);
+    }
+
+    /// 待机模式开设置:主视口只有 132×146,egui::Window 会被裁得只剩一角——
+    /// 照画廊的做法开独立原生视口:所在显示器居中、置顶、无边框自绘标题栏。
+    fn settings_viewport_ui(&mut self, ctx: &Context) {
+        if !self.show_settings {
+            return;
+        }
+        let tr = self.lang.strings();
+        let (mx, my, mw, mh) = self.gallery_host_monitor(ctx);
+        let ppp = ctx.pixels_per_point();
+        let sw = 540.0_f32.min(mw as f32 / ppp);
+        let sh = 680.0_f32.min(mh as f32 / ppp);
+        let pos = Pos2::new(
+            mx as f32 / ppp + (mw as f32 / ppp - sw) / 2.0,
+            my as f32 / ppp + (mh as f32 / ppp - sh) / 2.0,
+        );
+        // 窗口关闭后再比对,判断存图/去背设置是否需要落盘
+        let shot_before = self.shot;
+        let bg_before = self.bg_method;
+        let dark_before = self.dark_light;
+        let mut panel = (false, false, false);
+        let mut title_close = false;
+        ctx.show_viewport_immediate(
+            egui::ViewportId(egui::Id::unique("settings-standby")),
+            egui::ViewportBuilder::default()
+                .with_title(tr.settings_title)
+                .with_decorations(false)
+                .with_window_level(egui::WindowLevel::AlwaysOnTop)
+                .with_position(pos)
+                .with_inner_size(Vec2::new(sw, sh)),
+            |ui, _class| {
+                // 自绘标题栏:标题 + 右上角 ×(视口无边框)
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(tr.settings_title).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").clicked() {
+                            title_close = true;
+                        }
+                    });
+                });
+                ui.separator();
+                // 模型下载区加进来后内容变长:视口高度不够时允许滚动
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.set_min_width(sw - 32.0);
+                    ui.set_max_width(sw - 32.0);
+                    panel = self.settings_panel(ui);
+                });
+            },
+        );
+        let (close, lang_changed, debug_changed) = panel;
+        if close || title_close {
+            self.show_settings = false;
+        }
+        self.settings_persist(lang_changed, debug_changed, shot_before, bg_before, dark_before);
+    }
+
+    /// 设置项有改动就落盘:语言/调试开关直接比,存图格式/去背方法/明暗比快照。
+    fn settings_persist(
+        &mut self,
+        lang_changed: bool,
+        debug_changed: bool,
+        shot_before: ShotSettings,
+        bg_before: BgMethod,
+        dark_before: bool,
+    ) {
+        // 切了语言:托盘悬停提示里的「有新版本」提醒跟着换语言
+        if lang_changed {
+            self.sync_tray_tooltip();
         }
         if lang_changed
             || debug_changed
@@ -2947,37 +3261,58 @@ impl App {
         }
     }
 
-    /// 升级状态轮询:定时自动检查、检查结果分流、下载进度 → 就绪/失败
+    /// 升级状态轮询:定时自动检查、检查结果分流、下载进度 → 就绪 → 自动替换重启
     fn poll_update(&mut self, ctx: &Context) {
-        // 启动后到点静默检查(每次会话一次;直入标注模式已在 new() 里排除了)
+        // 已经发出替换重启、只等进程退出:别再碰升级状态(免得重复替换)
+        if self.restarting {
+            return;
+        }
+        // 定时自动检查:启动后 2 秒第一次,之后每 6 小时复查一次——程序常驻托盘
+        // 几天不退出,新版本要能自己冒出来。到点靠 request_repaint_after 叫醒
+        // (面板藏在托盘、没有别的重绘来源时也靠它)
         if let Some(at) = self.upd_auto_at {
-            if Instant::now() >= at && self.upd == UiState::Idle {
-                self.upd_auto_at = None;
-                self.upd_auto = true;
-                self.upd = UiState::Checking;
-                update::start_check();
+            ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
+            if Instant::now() >= at {
+                // 到点。面板上已经摆着 ↑ / 正在检查 / 正在下载就不查(同一个版本
+                // 没必要反复确认),定时器顺延一个周期——不能停在过去,否则每帧都请求重绘
+                self.upd_auto_at = Some(Instant::now() + UPDATE_CHECK_EVERY);
+                if matches!(self.upd, UiState::Idle | UiState::UpToDate | UiState::Failed(_)) {
+                    self.upd_auto = true;
+                    self.upd = UiState::Checking;
+                    self.uplog("auto check started");
+                    update::start_check();
+                }
             }
         }
         // 检查结果
         if let Some(res) = update::poll_check() {
+            let before = std::mem::replace(&mut self.upd, UiState::Idle);
             self.upd = match res {
                 Ok(Some(info)) => {
-                    // 自动检查命中才弹 toast;手动检查的状态就显示在设置面板里
-                    if self.upd_auto {
+                    // 自动检查命中才弹 toast,而且只在「刚发现这个版本」那一次:
+                    // 定时复查还是同一版本就不再打扰(面板上的 ↑ 一直在)
+                    if self.upd_auto && before != UiState::Available(info.clone()) {
                         let tr = self.lang.strings();
                         self.set_toast(Ok(i18n::fill(tr.upd_toast_new, &[&info.version])));
                     }
                     UiState::Available(info)
                 }
                 Ok(None) => UiState::UpToDate,
-                // 自动检查失败保持沉默(回到 Idle,下次点按钮再查)
-                Err(_) if self.upd_auto => {
-                    self.upd_auto_at = None;
-                    return;
-                }
+                // 自动检查失败保持沉默(回到 Idle,到点再查);手动检查的失败才显示出来
+                Err(_) if self.upd_auto => UiState::Idle,
                 Err(e) => UiState::Failed(e),
             };
-            self.upd_auto = false;
+            if self.upd_auto {
+                self.upd_auto = false;
+                self.upd_auto_at = Some(Instant::now() + UPDATE_CHECK_EVERY);
+            }
+            self.sync_tray_tooltip();
+            self.uplog(format_args!("check -> {:?}", self.upd));
+        } else if self.upd == UiState::Checking {
+            // 检查线程把结果放进槽里就完了,不会叫醒帧循环:窗口藏着或没人动的时候
+            // 可能很久都不来下一帧(实测隐藏待机 20s 都取不到结果)。检查期间自己
+            // 维持心跳,结果一出来就能取到
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
         // 下载中:进度刷新;终态转移(就绪/失败)
         if let UiState::Available(info) = self.upd.clone() {
@@ -2990,20 +3325,101 @@ impl App {
                 download::Phase::Done
                     if update::done_version().as_deref() == Some(info.version.as_str()) =>
                 {
-                    let tr = self.lang.strings();
                     self.upd = UiState::Ready(info);
-                    self.set_toast(Ok(tr.upd_ready.to_string()));
+                    self.uplog("package ready");
+                    // 待机下马上自动重启,看不到 toast;标注中才提示一句「等会儿自动升级」
+                    if self.mode == Mode::Active {
+                        let tr = self.lang.strings();
+                        self.set_toast(Ok(tr.upd_ready.to_string()));
+                    }
                 }
                 download::Phase::Failed => {
                     let tr = self.lang.strings();
-                    let msg = i18n::fill(
-                        tr.upd_failed,
-                        &[p.error.as_deref().unwrap_or("?")],
-                    );
+                    let msg = i18n::fill(tr.upd_failed, &[p.error.as_deref().unwrap_or("?")]);
+                    self.uplog(format_args!("download failed: {msg}"));
                     self.upd = UiState::Failed(msg);
+                    self.sync_tray_tooltip();
                 }
-                _ => {} // Cancelled:回到 Available 原状,可再次点下载
+                _ => {} // Cancelled:回到 Available 原状,可再次点 ↑
             }
+        }
+        // 自检:POINTTOFIX_UPDATETEST=1 时,发现新版本后自动点一次 ↑
+        // (与真实点击走同一个 start_upgrade;自动化验证升级链路用)
+        if !self.updtest_fired
+            && matches!(self.upd, UiState::Available(_))
+            && std::env::var("POINTTOFIX_UPDATETEST").is_ok()
+        {
+            self.updtest_fired = true;
+            self.start_upgrade();
+        }
+        // 一键升级收尾:升级包就绪后,待机且手头没在进行的事就替换重启。
+        // 下载途中进了标注 / 点了「开始标注」/ 正在拖面板 / 模型在下载,就先等——
+        // 回到待机那一刻再升级,不打断手头的事。待机帧率很低,补一个心跳保证到点能醒
+        if matches!(self.upd, UiState::Ready(_)) {
+            ctx.request_repaint_after(Duration::from_millis(250));
+            if self.safe_to_restart() {
+                self.restart_now(ctx);
+            }
+        }
+    }
+
+    /// 一键升级入口(面板 ↑ / 设置里的「立即升级」/ 自检钩子共用):开始下载升级包。
+    /// 下载解包完成后由 poll_update 在回到待机时自动替换重启。
+    fn start_upgrade(&mut self) {
+        if let UiState::Available(info) = self.upd.clone() {
+            self.uplog(format_args!("upgrade started -> {}", info.version));
+            update::start_download(info);
+        }
+    }
+
+    /// 升级链路的诊断日志(POINTTOFIX_GEOM_LOG=1):带进程启动以来的秒数——
+    /// 自动化验证时要靠它把「检查 → 点 ↑ → 下载 → 重启」的时序串起来
+    fn uplog(&self, msg: impl std::fmt::Display) {
+        if std::env::var("POINTTOFIX_GEOM_LOG").is_ok() {
+            let secs = PROCESS_START.get_or_init(Instant::now).elapsed().as_secs_f32();
+            eprintln!("[update +{secs:.1}s] {msg}");
+        }
+    }
+
+    /// 现在自动替换重启安不安全:待机、没点「开始标注」、没在拖面板、没有模型在下载。
+    /// 标注态一律等回到待机(退出标注时画布本来就清空,重启不丢东西);
+    /// 模型下载(最大 88 MB)被重启打断就得从头来,也等它下完。
+    fn safe_to_restart(&self) -> bool {
+        self.mode == Mode::Standby
+            && !self.pending_entry
+            && self.standby_drag_offset.is_none()
+            && !download::is_busy()
+    }
+
+    /// 真正的替换 + 重启。成功返回 true(调用方什么都不用再做,进程随后退出);
+    /// 失败把原因留在升级状态里(面板版本行红字),应用照常可用。
+    fn restart_now(&mut self, ctx: &Context) -> bool {
+        match update::apply_and_restart(self.hidden) {
+            Ok(()) => {
+                self.uplog(format_args!("replaced exe, successor spawned (hidden={}), closing", self.hidden));
+                self.restarting = true;
+                // 关主视口(ROOT)而不是当前视口:待机独立视口里升级重启,只关它进程不会退出
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
+                true
+            }
+            Err(e) => {
+                self.uplog(format_args!("apply failed: {e}"));
+                let tr = self.lang.strings();
+                self.upd = UiState::Failed(i18n::fill(tr.upd_failed, &[&e]));
+                self.sync_tray_tooltip();
+                false
+            }
+        }
+    }
+
+    /// 把当前版本 / 升级状态同步到托盘悬停提示(有新版本时附带提醒)
+    fn sync_tray_tooltip(&self) {
+        let new = match &self.upd {
+            UiState::Available(info) | UiState::Ready(info) => Some(info.version.as_str()),
+            _ => None,
+        };
+        if let Some(tray) = &self.tray {
+            tray.set_tooltip(&tray_tooltip_text(VERSION, new, self.lang.strings()));
         }
     }
 
@@ -4083,6 +4499,10 @@ impl eframe::App for App {
         if !self.shot_skip_chrome {
             self.gallery_ui(&ctx);
         }
+        // 待机开设置同样走独立原生视口(settings_ui 的 egui::Window 只适合标注全屏视口)
+        if self.mode == Mode::Standby && !self.shot_skip_chrome {
+            self.settings_viewport_ui(&ctx);
+        }
         if self.mode == Mode::Active && !self.shot_skip_chrome {
             self.ocr_window_ui(&ctx);
             self.sig_editor_ui(&ctx);
@@ -4272,5 +4692,69 @@ mod tests {
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(2048), "2.0 KB");
         assert_eq!(human_size(3 * 1024 * 1024), "3.00 MB");
+    }
+
+    // ---------- 升级:面板版本行 / 托盘提示 ----------
+
+    use crate::update::UpdateInfo;
+
+    fn info(version: &str) -> UpdateInfo {
+        UpdateInfo { version: version.to_string(), zip_url: String::new() }
+    }
+
+    fn progress(phase: download::Phase, received: u64, total: u64) -> download::Progress {
+        download::Progress { phase, received, total, error: None }
+    }
+
+    /// 初始/上次残留的下载状态是 Done:只要还没发现新版本,版本行就只有版本号
+    #[test]
+    fn status_line_shows_plain_version_until_update_found() {
+        let stale = progress(download::Phase::Done, 8, 8);
+        assert_eq!(status_line(&UiState::Idle, &stale, None), StatusLine::Version);
+        assert_eq!(status_line(&UiState::Checking, &stale, None), StatusLine::Version);
+        assert_eq!(status_line(&UiState::UpToDate, &stale, None), StatusLine::Version);
+        // Ready(等回到待机自动重启)只存在一帧,不单独表现
+        assert_eq!(status_line(&UiState::Ready(info("v0.3.5")), &stale, None), StatusLine::Version);
+    }
+
+    /// 发现新版本 → ↑;点了开始下载 → 进度;取消 → ↑ 回来
+    #[test]
+    fn status_line_exposes_arrow_then_progress() {
+        let upd = UiState::Available(info("v0.3.5"));
+        let arrow = StatusLine::Upgrade("v0.3.5".into());
+        // 残留的 Done 不是这次下载的:仍是待点击的 ↑
+        assert_eq!(status_line(&upd, &progress(download::Phase::Done, 8, 8), None), arrow);
+        assert_eq!(status_line(&upd, &progress(download::Phase::Cancelled, 0, 0), None), arrow);
+        let connecting = StatusLine::Downloading("v0.3.5".into(), None);
+        assert_eq!(status_line(&upd, &progress(download::Phase::Connecting, 0, 0), None), connecting);
+        let half = progress(download::Phase::Downloading, 4_000_000, 8_000_000);
+        assert_eq!(status_line(&upd, &half, None), StatusLine::Downloading("v0.3.5".into(), Some(50)));
+        // 总长未知(还没收到 Content-Length):只转圈,不显示百分比
+        let unknown = progress(download::Phase::Downloading, 123, 0);
+        assert_eq!(status_line(&upd, &unknown, None), connecting);
+    }
+
+    /// 失败要能在面板上看见(待机态 toast 画在面板外,看不见);重启后的确认优先
+    #[test]
+    fn status_line_failure_and_post_restart_note() {
+        let failed = UiState::Failed("boom".into());
+        let stale = progress(download::Phase::Failed, 0, 0);
+        assert_eq!(status_line(&failed, &stale, None), StatusLine::Failed("boom".into()));
+        // 重启后的确认文案优先于一切:哪怕紧接着的自动检查已经有了结果
+        let note = Some("已升级到 v0.3.5");
+        assert_eq!(
+            status_line(&UiState::UpToDate, &stale, note),
+            StatusLine::Updated("已升级到 v0.3.5".into())
+        );
+    }
+
+    #[test]
+    fn tray_tooltip_carries_version_and_update_hint() {
+        let tr = Lang::Zh.strings();
+        assert_eq!(tray_tooltip_text("0.3.4", None, tr), "PointToFix v0.3.4");
+        assert_eq!(
+            tray_tooltip_text("0.3.4", Some("v0.3.5"), tr),
+            "PointToFix v0.3.4 · 有新版本 v0.3.5"
+        );
     }
 }

@@ -6,6 +6,7 @@
 //! pointtofix gallery list   [--query 文本] [--json]            # 截图库检索(FTS/LIKE)
 //! pointtofix gallery get    --id N [--json]                    # 单条详情(含 OCR 行)
 //! pointtofix gallery delete --id N [--json]                    # 删除(图进回收站)
+//! pointtofix --version                                        # 版本号(不启动 GUI)
 //! ```
 //! - 坐标为虚拟桌面物理像素,语义与 GUI 框选一致(允许负值,越界自动裁);
 //! - 无 `--out`:落到画廊目录(%APPDATA%\pointtofix\gallery)并写 SQLite,
@@ -45,6 +46,8 @@ pub enum GalleryCmd {
 pub enum CliAction {
     /// 不带 --capture/--capture-full/gallery:正常启动 GUI
     Gui,
+    /// --version / -V:打印版本号后退出(不启动 GUI;嵌入方核对版本用)
+    Version,
     Run(CliArgs),
     Gallery(GalleryCmd),
     Bad(String),
@@ -52,6 +55,9 @@ pub enum CliAction {
 
 pub fn parse(args: impl Iterator<Item = String>) -> CliAction {
     let args: Vec<String> = args.collect();
+    if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
+        return CliAction::Version;
+    }
     // gallery 子命令
     if args.first().map(String::as_str) == Some("gallery") {
         return parse_gallery(&args[1..]);
@@ -93,7 +99,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> CliAction {
             "--json" => json = true,
             other => {
                 return CliAction::Bad(format!(
-                    "未知参数 {other}(支持 --capture x,y,w,h / --capture-full / --out path / --ocr / --json / gallery list|get|delete)"
+                    "未知参数 {other}(支持 --capture x,y,w,h / --capture-full / --out path / --ocr / --json / --version / gallery list|get|delete)"
                 ))
             }
         }
@@ -162,6 +168,10 @@ fn parse_gallery(rest: &[String]) -> CliAction {
 pub fn run(action: CliAction) -> i32 {
     attach_console();
     match action {
+        CliAction::Version => {
+            println!("pointtofix {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
         CliAction::Run(args) => run_capture(args),
         CliAction::Gallery(cmd) => run_gallery(cmd),
         CliAction::Bad(msg) => {
@@ -470,5 +480,33 @@ fn attach_console() {
     use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_args(args: &[&str]) -> CliAction {
+        parse(args.iter().map(|s| s.to_string()))
+    }
+
+    /// --version / -V 只认第一个参数:不能被 --capture 之类的取值参数误吞
+    #[test]
+    fn version_flag_is_recognized_up_front() {
+        for args in [["--version"], ["-V"]] {
+            assert!(matches!(parse_args(&args), CliAction::Version), "{args:?} 应识别为 --version");
+        }
+        // 不带参数照常进 GUI;--version 出现在别的位置不当版本查询
+        assert!(matches!(parse_args(&[]), CliAction::Gui));
+        assert!(!matches!(parse_args(&["--json", "--version"]), CliAction::Version));
+    }
+
+    #[test]
+    fn unknown_flag_error_mentions_version() {
+        let CliAction::Bad(msg) = parse_args(&["--nope"]) else {
+            panic!("未知参数应返回 Bad");
+        };
+        assert!(msg.contains("--version"), "帮助文案要列出 --version:{msg}");
     }
 }

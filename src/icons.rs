@@ -8,6 +8,8 @@ use eframe::egui::{
 pub enum Icon {
     /// 设置(齿轮)
     Settings,
+    /// 升级(向上的箭头 + 底线):待机面板「有新版本」的入口
+    Upgrade,
     /// 笔宽档位 1..=4(圆点逐渐变大)
     Dot(u8),
     Pen,
@@ -67,6 +69,20 @@ pub fn draw(p: &Painter, icon: Icon, rect: Rect, color: Color32, bg: Color32) {
                     Stroke::new(2.6, color),
                 );
             }
+        }
+        Icon::Upgrade => {
+            // 升级:向上的实心箭头 + 底线(更新到新版本)
+            let tip = Pos2::new(c.x, c.y - h * 0.85);
+            let tail = Pos2::new(c.x, c.y + h * 0.55);
+            let base = arrow_head(p, tail, tip, h * 1.15, color);
+            p.line_segment([tail, base], Stroke::new(1.8, color));
+            p.line_segment(
+                [
+                    Pos2::new(c.x - h * 0.9, c.y + h * 0.95),
+                    Pos2::new(c.x + h * 0.9, c.y + h * 0.95),
+                ],
+                Stroke::new(1.8, color),
+            );
         }
         Icon::Dot(level) => {
             let r = match level {

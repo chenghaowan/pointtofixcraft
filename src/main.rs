@@ -50,10 +50,31 @@ fn load_icon() -> egui::IconData {
 /// 并返回 true(调用方应退出)。互斥体句柄有意不关:进程存活期间持有,退出时
 /// 系统自动释放。「Local\」前缀 = 同一会话内单例,不同登录会话互不干扰。
 ///
+/// `POINTTOFIX_INSTANCE_ID=<名字>` 给互斥体名加后缀:同机并排跑一个互不相认的
+/// 隔离实例(自动化验证升级链路用),不打扰正在使用的那个实例。
+///
 /// 已知小窗口期:首个实例刚拿到互斥体、窗口尚未建好的 ~0.1s 内双开,
 /// 第二个实例找不到窗口,静默退出(重试几次把窗口期盖掉)。
 fn already_running_focus_existing() -> bool {
-    let created = unsafe { CreateMutexW(None, false, w!("Local\\PointToFixCraft.SingleInstance")) };
+    let name: Vec<u16> = match std::env::var("POINTTOFIX_INSTANCE_ID") {
+        // 只放行安全字符,别让反斜杠之类改写内核对象命名空间
+        Ok(id)
+            if !id.is_empty()
+                && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') =>
+        {
+            format!("Local\\PointToFixCraft.SingleInstance.{id}")
+                .encode_utf16()
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let created = unsafe {
+        if name.is_empty() {
+            CreateMutexW(None, false, w!("Local\\PointToFixCraft.SingleInstance"))
+        } else {
+            CreateMutexW(None, false, PCWSTR(name.as_ptr()))
+        }
+    };
     let already = match created {
         // CreateMutexW 在「已存在」时仍返回有效句柄,靠 GetLastError 区分
         Ok(_) => unsafe { GetLastError() == ERROR_ALREADY_EXISTS },
@@ -90,6 +111,9 @@ fn main() -> eframe::Result<()> {
         cli::CliAction::Gui => {}
         action => std::process::exit(cli::run(action)),
     }
+    // 升级重启拉起的新进程:先等旧进程退净——单实例互斥体此刻还在它手里,
+    // 不等的话下面的守护会把新进程当成「第二个实例」直接退出(见 update.rs)
+    update::wait_predecessor();
     // 单实例:已有一个 GUI 实例在跑时把它唤到前台,本次直接退出。
     // CLI 子命令不受限(它们瞬起瞬灭,不创建互斥体)。
     if already_running_focus_existing() {
@@ -97,10 +121,13 @@ fn main() -> eframe::Result<()> {
     }
     // 升级后的新进程:后台清理上一次升级留下的 *.exe.old / .part(见 update.rs)
     update::cleanup_startup();
+    // 升级重启前面板藏在托盘的,新进程也藏着启动(托盘图标照常在)
+    let hidden = update::start_hidden();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(app::STANDBY_SIZE)
+            .with_visible(!hidden)
             .with_resizable(false)
             .with_decorations(false)
             .with_transparent(true)
@@ -111,6 +138,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "PointToFix",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, hidden)))),
     )
 }

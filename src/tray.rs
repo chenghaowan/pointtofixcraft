@@ -32,8 +32,14 @@ const TRAY_ID: &str = "pointtofix-tray";
 const MENU_SHOW: &str = "ptf-show";
 const MENU_EXIT: &str = "ptf-exit";
 
-/// 建托盘(必须在主线程调用);失败不致命(仅失去托盘入口),返回 None
-pub fn init(ctx: &egui::Context, show_text: &str, exit_text: &str) -> Option<Tray> {
+/// 建托盘(必须在主线程调用);失败不致命(仅失去托盘入口),返回 None。
+/// `tooltip` 是悬停提示(带版本号;有新版本时由 [`Tray::set_tooltip`] 追加提醒)
+pub fn init(
+    ctx: &egui::Context,
+    show_text: &str,
+    exit_text: &str,
+    tooltip: &str,
+) -> Option<Tray> {
     let rgba = image::load_from_memory(include_bytes!("../assets/pointtofixcraft.png"))
         .ok()?
         .into_rgba8();
@@ -49,7 +55,7 @@ pub fn init(ctx: &egui::Context, show_text: &str, exit_text: &str) -> Option<Tra
     let icon_builder = tray_icon::TrayIconBuilder::new()
         .with_id(TRAY_ID)
         .with_icon(icon)
-        .with_tooltip("PointToFix")
+        .with_tooltip(tooltip)
         .with_menu(Box::new(menu))
         // 左键点击发 TrayIconEvent(用于唤回面板),右键才弹菜单
         .with_menu_on_left_click(false);
@@ -107,5 +113,11 @@ impl Tray {
             .lock()
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default()
+    }
+
+    /// 改悬停提示(版本号 / 有新版本时的提醒)。面板藏进托盘后,这里是
+    /// 唯一还能看到版本和升级提醒的地方
+    pub fn set_tooltip(&self, text: &str) {
+        let _ = self._icon.set_tooltip(Some(text));
     }
 }
