@@ -678,6 +678,25 @@ impl App {
         if layout_changed {
             self.virtual_rect = vrect;
             self.monitors = capture::monitor_rects();
+            // 待机面板可能正停在「旧布局里合法、新布局里够不着」的位置(比如
+            // 停靠的那台屏被拔了):钳回最近的显示器,否则右上角 × 点不到,
+            // 面板整块看不见,只能重启。拖拽中不动手(standby_drag_follow 自己会钳)。
+            if self.mode == Mode::Standby
+                && !self.pending_entry
+                && self.standby_drag_offset.is_none()
+            {
+                if let Some(hwnd) = self.hwnd {
+                    let mut r = RECT::default();
+                    if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() {
+                        let p = Pos2::new(r.left as f32, r.top as f32);
+                        let ppp = ctx.pixels_per_point().max(0.1);
+                        let clamped = self.clamp_standby_px(p, ppp);
+                        if (clamped.x - p.x).abs() > 0.5 || (clamped.y - p.y).abs() > 0.5 {
+                            self.move_window_px(ctx, clamped);
+                        }
+                    }
+                }
+            }
         }
         if self.mode != Mode::Active {
             return;
@@ -777,6 +796,10 @@ impl App {
 
     /// 拖拽跟随:把窗口挪到「当前光标 - 抓取偏移」。物理像素直达 HWND,
     /// 不经过 egui 的逻辑坐标换算,跨 DPI 边界也不会漂。
+    ///
+    /// 目标点必须再钳回最近显示器:跟随是 1:1 的,不钳的话面板能被推进多屏
+    /// 死区(比如本机主屏右侧 x>2560 的空隙),右上角 × 悬在光标够不着的区域,
+    /// 「拖过之后 × 失灵」就是这么来的。
     fn standby_drag_follow(&self) {
         let Some((ox, oy)) = self.standby_drag_offset else { return };
         let Some(hwnd) = self.hwnd else { return };
@@ -784,12 +807,19 @@ impl App {
         if unsafe { GetCursorPos(&mut pt) }.is_err() {
             return;
         }
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+            return;
+        }
+        let size = Vec2::new((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+        let p = self
+            .snap_px_to_monitor(Pos2::new((pt.x - ox) as f32, (pt.y - oy) as f32), size);
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
                 None,
-                pt.x - ox,
-                pt.y - oy,
+                p.x as i32,
+                p.y as i32,
                 0,
                 0,
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
